@@ -1,0 +1,60 @@
+html { height: 100%; }
+body {
+    margin: 0; padding: 6px;
+    font-family: "Microsoft YaHei", "PingFang SC", sans-serif;
+    font-size: 12px; color: #d8d8d8; background: #323232;
+    height: 100%; box-sizing: border-box; overflow: hidden;
+    display: flex; flex-direction: column;
+}
+#hd { display: flex; align-items: baseline; justify-content: space-between; padding: 2px 2px 6px 2px; }
+#hd .title { font-size: 14px; font-weight: bold; color: #f0f0f0; }
+#hd .ver { color: #9a9a9a; font-size: 11px; }
+#docbar { display: flex; align-items: center; justify-content: space-between; background: #3a3a3a; border: 1px solid #4a4a4a; border-radius: 3px; padding: 4px 6px; margin-bottom: 6px; }
+#docInfo { color: #bcd6f0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button {
+    background: #4a4a4a; color: #e0e0e0; border: 1px solid #5a5a5a; border-radius: 3px;
+    padding: 4px 8px; margin: 0 4px 0 0; cursor: pointer; font-size: 12px; font-family: inherit;
+}
+button:hover { background: #555; }
+button.primary { background: #2d6db5; border-color: #3a7cc5; }
+button.primary:hover { background: #3579c4; }
+button.mini { padding: 2px 8px; }
+button[disabled], button.disabled { opacity: 0.45; cursor: default; }
+#toolbar { margin-bottom: 6px; }
+#main { display: flex; flex: 1 1 auto; min-height: 0; }
+#left { flex: 1 1 55%; min-width: 0; display: flex; flex-direction: column; margin-right: 6px; }
+#right { flex: 1 1 45%; min-width: 0; overflow-y: auto; }
+.sectitle { color: #9a9a9a; margin-bottom: 4px; }
+#list { flex: 1 1 auto; overflow-y: auto; background: #2b2b2b; border: 1px solid #454545; border-radius: 3px; }
+#list .empty { padding: 10px; color: #888; }
+.row { display: flex; align-items: center; padding: 2px 4px; border-bottom: 1px solid #383838; cursor: default; }
+.row:hover { background: #363636; }
+.row.sel { background: #274b73; }
+.row .ck { margin-right: 4px; }
+.row select { max-width: 110px; margin-right: 6px; background: #3f3f3f; color: #ddd; border: 1px solid #555; border-radius: 2px; font-size: 11px; font-family: inherit; }
+.row .path { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #cfcfcf; }
+.row .badge { margin-left: 4px; padding: 0 4px; border-radius: 2px; font-size: 10px; background: #555; color: #ccc; }
+.row .badge.warn { background: #7a5b1e; color: #ffd; }
+.row .badge.hide { background: #6b3030; color: #fdd; }
+.row .badge.skip { background: #444; color: #aaa; }
+.cur { color: #bcd6f0; margin-bottom: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-ck { display: block; margin: 4px 0; }
+.pgrid { display: flex; flex-wrap: wrap; }
+.pgrid label { display: flex; flex-direction: column; width: 78px; margin: 0 6px 6px 0; color: #a8a8a8; }
+.pgrid input, .wide input { background: #2b2b2b; color: #e8e8e8; border: 1px solid #555; border-radius: 2px; padding: 3px 4px; margin-top: 2px; font-family: inherit; font-size: 12px; }
+.wide { display: block; width: 100%; margin-bottom: 6px; color: #a8a8a8; }
+#btnApplyAll { width: auto; margin-bottom: 8px; }
+#previewWrap { border-top: 1px solid #454545; padding-top: 6px; }
+#pImg { display: block; width: 150px; height: 150px; background: #242424; border: 1px solid #454545; border-radius: 3px; object-fit: contain; }
+.pvname { margin-top: 4px; color: #cfcfcf; }
+.pvnote { color: #8a8a8a; font-size: 11px; }
+#foot { margin-top: 6px; border-top: 1px solid #454545; padding-top: 6px; }
+#actions { margin: 4px 0; }
+#status { color: #9ad29a; min-height: 16px; color: #b9b9b9; overflow: hidden; text-overflow: ellipsis; }
+#status.err { color: #ff9a9a; }
+#status.ok { color: #9ad29a; }
+#mask { position: fixed; left: 0; top: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.45); display: flex; align-items: center; justify-content: center; }
+#mask.hidden { display: none; }
+#maskBox { background: #3a3a3a; border: 1px solid #5a5a5a; border-radius: 4px; max-width: 85%; padding: 12px 14px; box-shadow: 0 4px 16px rgba(0,0,0,0.5); }
+#maskText { white-space: pre-wrap; color: #e6e6e6; margin-bottom: 10px; max-height: 300px; overflow: auto; }
+#maskBtns { text-align: right; }

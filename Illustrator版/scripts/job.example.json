@@ -1,0 +1,20 @@
+{
+  "source_ai": "",
+  "output_dir": "",
+  "no_overlap": true,
+  "defaults": {
+    "min_line_mm": 0.10,
+    "line_mm": 0.15,
+    "gap_dense_mm": 0.12,
+    "gap_mid_mm": 0.15,
+    "gap_sparse_mm": 0.20
+  },
+  "layers": [
+    { "source_path": "标题", "enabled": true, "pattern": "concentric" },
+    { "source_path": "人物/头发", "enabled": true, "pattern": "flow", "direction_deg": 0, "amplitude_mm": 0.9, "wavelength_mm": 12 },
+    { "source_path": "人物/脸", "enabled": false },
+    { "source_path": "人物", "enabled": true, "pattern": "parallel", "direction_deg": 0 },
+    { "source_path": "飘带", "enabled": true, "pattern": "chevron", "direction_deg": 90, "amplitude_mm": 0.5, "wavelength_mm": 6 },
+    { "source_path": "背景", "enabled": true, "pattern": "wave", "direction_deg": 0, "gradient_axis": "vertical", "dense_end": "bottom" }
+  ]
+}

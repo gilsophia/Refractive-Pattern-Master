@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>折光纹工具箱</title>
+<link rel="stylesheet" href="css/panel.css">
+<script src="js/CSInterface.js"></script>
+</head>
+<body>
+<div id="hd">
+  <span class="title">折光纹工具箱</span>
+  <span class="ver">Illustrator · 面板版</span>
+</div>
+<div id="docbar">
+  <span id="docInfo">未连接文档</span>
+  <button id="btnRefresh" class="mini">刷新</button>
+</div>
+<div id="toolbar">
+  <button id="btnAllOn">全启用</button>
+  <button id="btnAllOff">全禁用</button>
+  <button id="btnSugAll">建议全部</button>
+  <button id="btnSugCur">建议当前</button>
+</div>
+<div id="main">
+  <div id="left">
+    <div class="sectitle">图层 / 纹样（勾选 = 生成；点选一行编辑参数）</div>
+    <div id="list"><div class="empty">打开源文档后点"刷新"。</div></div>
+  </div>
+  <div id="right">
+    <div class="sectitle">当前图层参数</div>
+    <div id="curName" class="cur">（未选择）</div>
+    <label class="row-ck"><input type="checkbox" id="ckAnalysis" checked> 建议时读取画面内容</label>
+    <div class="pgrid">
+      <label>线宽mm<input id="pLine"></label>
+      <label>方向°<input id="pDir"></label>
+      <label>振幅mm<input id="pAmp"></label>
+      <label>波长mm<input id="pWave"></label>
+      <label>密隙<input id="pDense"></label>
+      <label>中隙<input id="pMid"></label>
+      <label>疏隙<input id="pSparse"></label>
+      <label>线长mm<input id="pSeg"></label>
+      <label>中心X<input id="pCx"></label>
+      <label>中心Y<input id="pCy"></label>
+      <label>内径mm<input id="pInner"></label>
+      <label>容差<input id="pTol"></label>
+    </div>
+    <label class="wide">高级参数 (key=value,逗号分隔)<input id="pExtra"></label>
+    <button id="btnApplyAll" class="wide">线宽 / 间隙应用到全部启用层</button>
+    <div id="previewWrap">
+      <div class="sectitle">纹样预览</div>
+      <img id="pImg" alt="">
+      <div id="pName" class="pvname"></div>
+      <div id="pNote" class="pvnote">示意图；参数不实时重绘</div>
+    </div>
+  </div>
+</div>
+<div id="foot">
+  <label class="row-ck"><input type="checkbox" id="ckNoOverlap" checked> 避免重复生成（子层优先）</label>
+  <div id="actions">
+    <button id="btnGen" class="primary">生成母版</button>
+    <button id="btnExp">逐组导出</button>
+  </div>
+  <div id="status">就绪。</div>
+</div>
+<div id="mask" class="hidden"><div id="maskBox"><div id="maskText"></div><div id="maskBtns"></div></div></div>
+<script src="js/main.js"></script>
+</body>
+</html>

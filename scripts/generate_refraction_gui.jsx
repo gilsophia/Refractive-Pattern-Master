@@ -334,18 +334,24 @@
             try { opts.alphaChannels = true; } catch (e1) {}
             try { opts.layers = true; } catch (e2) {}
             var target = null;
-            if (src.path) {
+            var sourceDir = null;
+            try { sourceDir = src.path; } catch (eUnsaved) {}
+            if (sourceDir) {
                 var nm = String(src.name).replace(/\.(psd|psb|tif|tiff|png)$/i, '');
-                target = new File(src.path.fsName + '/' + nm + '-拆分前副本.psd');
+                target = new File(sourceDir.fsName + '/' + nm + '-拆分前副本.psd');
             } else {
                 var dir = Folder.selectDialog('当前文档尚未保存过。请选择存放"拆分前副本"的目录');
                 if (!dir) return null;
                 target = new File(dir.fsName + '/' + String(src.name) + '-拆分前副本.psd');
             }
+            var basePath = target.fsName.replace(/\.psd$/i, ''), suffix = 1;
+            while (target.exists) target = new File(basePath + '-' + (suffix++) + '.psd');
             src.saveAs(target, opts, true);   // asCopy=true: 只写副本, 不影响当前文档
             return target;
         }
         function rebuildAfterSplit() {
+            var previous = {};
+            for (var pi = 0; pi < infos.length; pi++) previous[infos[pi].id] = asg[pi];
             infos = [];
             ZG.collectLayers(src, '', infos);
             if (!infos.length) { dlg.close(); return; }
@@ -356,6 +362,7 @@
                 a2.pattern = sugg2[n2].pattern;
                 a2.direction_deg = String(sugg2[n2].direction_deg);
                 a2.enabled = infos[n2].visible && !sugg2[n2].skip;
+                if (previous[infos[n2].id]) { a2 = previous[infos[n2].id]; if (a2.split && !infos[n2].visible) a2.enabled = false; a2.split = false; }
                 asg.push(a2);
             }
             analysisCache = {};
@@ -374,6 +381,7 @@
             try { dlg.update(); } catch (eU0) {}
             try {
                 copyFile = savePreSplitCopy();
+                if (!copyFile) { hint.text = '已取消拆分'; return; }
             } catch (eS) {
                 if (!confirm('另存副本失败：' + (eS && eS.message ? eS.message : String(eS)) + '\n\n仍要继续拆分吗？（建议先手动另存一份）')) { hint.text = ''; return; }
             }

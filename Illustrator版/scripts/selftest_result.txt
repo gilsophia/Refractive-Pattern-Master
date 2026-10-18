@@ -1,0 +1,20 @@
+﻿折光纹工具箱 · Illustrator 版 自检结果
+时间: Sun Oct 11 2026 23:44:00 GMT-0400
+Illustrator: Adobe Illustrator 30.6.0  核心: 2026-10-11-ai0.3a
+
+PASS 核心版本读取  [2026-10-11-ai0.3a]
+PASS Illustrator 环境  [Adobe Illustrator 30.6.0]
+PASS 不折光标记识别
+PASS 奇偶栅格 内部点
+PASS 奇偶栅格 外部点
+PASS 重叠联合(非零环绕)
+PASS 孔洞判定
+PASS 联合轮廓(重叠)  [loops=1 pts=8]
+PASS 联合轮廓(带孔)  [loops=2]
+PASS 覆盖率检测
+PASS 等距轮廓纹生成
+PASS 点阵纹生成
+PASS 辐射摩尔纹生成
+PASS 矢量画面分析
+
+全部通过

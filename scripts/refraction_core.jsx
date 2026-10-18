@@ -2,7 +2,7 @@
  * 由 generate_refraction.jsx (job.json 模式) 与 generate_refraction_gui.jsx (手动分配模式) 通过 $.evalFile 共用。
  * 不包含 UI 与 JSON 解析, 只暴露 ZG.generate / ZG.collectLayers 等。 */
 var ZG = {};
-var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实际运行的版本
+var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实际运行的版本
 
 (function () {
     var c = charIDToTypeID, s = stringIDToTypeID;
@@ -708,6 +708,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         var name = String(info.name || '');
         var bd = info.bounds;
         var r = { pattern: 'facet', direction_deg: 0, skip: false, hide: false, reason: '', candidates: null };
+        if (info.type === 'LayerSet' && /[（(]内容拆分[）)]$/.test(name)) { r.skip = true; r.reason = '内容拆分容器 → 仅对子层生成纹样'; return r; }
         if (isNoRefraction(name)) { r.hide = true; r.reason = '名称含不折光标记 → 照常生成但输出组隐藏'; return r; }
         /* 调整层(色阶/曲线/颜色查找/色相饱和度等)没有自己的像素, 取样必为空, 默认跳过。 */
         var adjKinds = ['LEVELS', 'CURVES', 'COLORLOOKUP', 'HUESATURATION', 'BRIGHTNESSCONTRAST', 'VIBRANCE', 'EXPOSURE', 'COLORBALANCE', 'BLACKANDWHITE', 'PHOTOFILTER', 'CHANNELMIXER', 'INVERSION', 'POSTERIZE', 'THRESHOLD', 'SELECTIVECOLOR', 'GRADIENTMAP'];
@@ -1063,11 +1064,11 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
      * 纯启发式(不是 AI 语义分割), 结果需要人工复核; 调用方应先另存源文件副本。 */
     function renderLayerSmallRGB(srcDoc, layer, reuse, longSide) {
         var prevDoc = app.activeDocument, oldUnits = app.preferences.rulerUnits;
-        var out = { ok: false };
+        var out = { ok: false }, bmp = null, ownDoc = !reuse, doc = null;
         try {
             app.preferences.rulerUnits = Units.PIXELS;
             var W = srcDoc.width.as('px'), H = srcDoc.height.as('px');
-            var doc = (reuse && reuse.doc) ? reuse.doc : null;
+            doc = (reuse && reuse.doc) ? reuse.doc : null;
             if (!doc) {
                 doc = app.documents.add(srcDoc.width, srcDoc.height, srcDoc.resolution, 'ZG_split_sample', NewDocumentMode.RGB, DocumentFill.TRANSPARENT);
                 if (reuse) reuse.doc = doc;
@@ -1089,16 +1090,48 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
             var visN = 0;
             for (var vi = 0; vi < doc.layers.length; vi++) if (doc.layers[vi].visible) visN++;
             if (visN >= 2) { try { doc.mergeVisibleLayers(); } catch (eM) {} }
-            var longSide0 = Math.max(W, H), sc = (longSide || 176) / longSide0;
-            var aw = Math.max(8, Math.round(W * sc)), ah = Math.max(8, Math.round(H * sc));
+            var longSide0 = Math.max(W, H);
+            // Stay below ExtendScript's large-array performance cliff. Do not stretch tiny images.
+            var sc = Math.min(1, Math.max(32, Math.min(288, longSide || 256)) / longSide0);
+            var aw = Math.max(1, Math.round(W * sc)), ah = Math.max(1, Math.round(H * sc));
             doc.resizeImage(aw, ah, doc.resolution, ResampleMethod.BILINEAR);
-            var bmp = new File(Folder.temp.fsName + '/ZG_split_' + String(new Date().getTime()) + '.bmp');
+            bmp = new File(Folder.temp.fsName + '/ZG_split_' + String(new Date().getTime()) + '.bmp');
             var opts = new BMPSaveOptions();
             opts.alphaChannels = false;
             try { opts.depth = BMPDepthType.TWENTYFOUR; } catch (eD) {}
             opts.rleCompression = false; opts.flipRowOrder = false;
             doc.saveAs(bmp, opts, true);
             var img = readBMP(bmp);
+            if (!img) throw new Error('无法读取拆分分析图');
+            // Render the actual layer transparency as a separate white-on-black BMP.
+            // Colour alone cannot distinguish white clouds/clothing from transparent pixels.
+            loadTransparency(doc, doc.activeLayer);
+            try { var alphaBounds = doc.selection.bounds; } catch (eNoPixels) { throw new Error('图层没有可见内容'); }
+            var coverage = doc.artLayers.add();
+            var white = new SolidColor(); white.rgb.hexValue = 'FFFFFF';
+            doc.selection.fill(white);
+            doc.selection.deselect();
+            for (var av = 0; av < doc.layers.length; av++) doc.layers[av].visible = (doc.layers[av].id === coverage.id);
+            var blackLayer = doc.artLayers.add();
+            blackLayer.move(coverage, ElementPlacement.PLACEAFTER);
+            var black = new SolidColor(); black.rgb.hexValue = '000000';
+            doc.selection.selectAll(); doc.selection.fill(black); doc.selection.deselect();
+            doc.activeLayer = coverage;
+            doc.mergeVisibleLayers();
+            doc.saveAs(bmp, opts, true);
+            var alphaImg = readBMP(bmp);
+            if (!alphaImg || alphaImg.w !== img.w || alphaImg.h !== img.h) throw new Error('透明度取样失败');
+            img.alpha = alphaImg.lum;
+            // BMP colour was composited against white; undo the matte for edge classification.
+            for (var ai = 0; ai < img.rgb.length; ai++) {
+                var a = img.alpha[ai] / 255, col = img.rgb[ai];
+                if (a > 0 && a < 1) {
+                    var rr = Math.max(0, Math.min(255, Math.round((((col >> 16) & 255) - 255 * (1 - a)) / a)));
+                    var gg = Math.max(0, Math.min(255, Math.round((((col >> 8) & 255) - 255 * (1 - a)) / a)));
+                    var bb = Math.max(0, Math.min(255, Math.round(((col & 255) - 255 * (1 - a)) / a)));
+                    img.rgb[ai] = (rr << 16) | (gg << 8) | bb;
+                }
+            }
             try { bmp.remove(); } catch (eR) {}
             doc.resizeImage(W, H, doc.resolution, ResampleMethod.BILINEAR);
             if (img) {
@@ -1109,46 +1142,63 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         } catch (e) {
             out.ok = false; out.err = (e && e.message) ? e.message : String(e);
         } finally {
+            if (bmp) { try { bmp.remove(); } catch (eTmp) {} }
+            if (ownDoc && doc) { try { doc.close(SaveOptions.DONOTSAVECHANGES); } catch (eClose) {} }
             try { app.activeDocument = prevDoc; } catch (eF) {}
             app.preferences.rulerUnits = oldUnits;
         }
         return out;
     }
     /* 小图上跑 k-means(样本子集), 返回扁平中心 {cr,cg,cb,k}(避免 centers[c][0] 的慢访问) */
-    function kmeansSmall(rgb, n, k, iters, seed) {
-        var samples = [], step = Math.max(1, Math.floor(n / 3000));
-        for (var i = 0; i < n; i += step) samples.push(rgb[i]);
-        if (samples.length < k) return null;
+    function kmeansSmall(rgb, n, k, iters, seed, alpha) {
+        var visible = 0, i;
+        for (i = 0; i < n; i++) if (!alpha || alpha[i] > 0) visible++;
+        if (!visible) return null;
+        var step = Math.max(1, Math.ceil(visible / 3000)), ordinal = 0;
         var sr = [], sg = [], sb = [];
-        for (i = 0; i < samples.length; i++) {
-            sr.push((samples[i] >> 16) & 255); sg.push((samples[i] >> 8) & 255); sb.push(samples[i] & 255);
+        for (i = 0; i < n; i++) {
+            if (alpha && alpha[i] <= 0) continue;
+            if ((ordinal++ % step) !== 0) continue;
+            sr.push((rgb[i] >> 16) & 255); sg.push((rgb[i] >> 8) & 255); sb.push(rgb[i] & 255);
         }
-        var ns = sr.length;
-        var cr = [], cg = [], cb = [];
-        for (i = 0; i < k; i++) {
-            var idx = Math.floor(ns * (i + 0.5) / k);
-            cr.push(sr[idx]); cg.push(sg[idx]); cb.push(sb[idx]);
+        var ns = sr.length, cr = [sr[0]], cg = [sg[0]], cb = [sb[0]], nearest = [];
+        for (i = 0; i < ns; i++) nearest[i] = 1e18;
+        var limit = Math.max(1, Math.min(24, Math.round(k || 10))), c2, dr, dg, db, d2;
+        while (cr.length < limit) {
+            var last = cr.length - 1, far = 0, farD = -1;
+            for (i = 0; i < ns; i++) {
+                dr = sr[i] - cr[last]; dg = sg[i] - cg[last]; db = sb[i] - cb[last];
+                d2 = dr * dr + dg * dg + db * db;
+                if (d2 < nearest[i]) nearest[i] = d2;
+                if (nearest[i] > farD) { farD = nearest[i]; far = i; }
+            }
+            if (farD < 9) break;
+            cr.push(sr[far]); cg.push(sg[far]); cb.push(sb[far]);
         }
+        k = cr.length;
         for (var it = 0; it < (iters || 8); it++) {
-            var ar = [], ag = [], ab = [], ac = [];
+            var ar = [], ag = [], ab = [], ac = [], movement = 0;
             for (i = 0; i < k; i++) { ar.push(0); ag.push(0); ab.push(0); ac.push(0); }
             for (i = 0; i < ns; i++) {
-                var best = 0, bd = 1e18, r0 = sr[i], g0 = sg[i], b0 = sb[i];
-                for (var c2 = 0; c2 < k; c2++) {
-                    var dr = r0 - cr[c2], dg = g0 - cg[c2], db = b0 - cb[c2];
-                    var d2 = dr * dr + dg * dg + db * db;
+                var best = 0, bd = 1e18;
+                for (c2 = 0; c2 < k; c2++) {
+                    dr = sr[i] - cr[c2]; dg = sg[i] - cg[c2]; db = sb[i] - cb[c2];
+                    d2 = dr * dr + dg * dg + db * db;
                     if (d2 < bd) { bd = d2; best = c2; }
                 }
-                ar[best] += r0; ag[best] += g0; ab[best] += b0; ac[best]++;
+                ar[best] += sr[i]; ag[best] += sg[i]; ab[best] += sb[i]; ac[best]++;
             }
-            for (c2 = 0; c2 < k; c2++) {
-                if (ac[c2]) { cr[c2] = ar[c2] / ac[c2]; cg[c2] = ag[c2] / ac[c2]; cb[c2] = ab[c2] / ac[c2]; }
+            for (c2 = 0; c2 < k; c2++) if (ac[c2]) {
+                var nr = ar[c2] / ac[c2], ng = ag[c2] / ac[c2], nb = ab[c2] / ac[c2];
+                movement += Math.abs(nr-cr[c2]) + Math.abs(ng-cg[c2]) + Math.abs(nb-cb[c2]);
+                cr[c2] = nr; cg[c2] = ng; cb[c2] = nb;
             }
+            if (movement < 0.5) break;
         }
         for (i = 0; i < k; i++) { cr[i] = Math.round(cr[i]); cg[i] = Math.round(cg[i]); cb[i] = Math.round(cb[i]); }
         return { cr: cr, cg: cg, cb: cb, k: k };
     }
-    /* 逐像素归类 + 同色连通域; 只处理内容像素(近白视为背景)。量化色缓存避免重复算距离。 */
+    /* 逐像素归类 + 同色连通域; 按透明度识别内容像素，白色本身也是内容。量化色缓存避免重复算距离。 */
     function buildParts(img, centers, minArea) {
         var w = img.w, h = img.h, rgb = img.rgb, n = w * h;
         var cr = centers.cr, cg = centers.cg, cb = centers.cb, k = centers.k;
@@ -1159,7 +1209,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         var cache = new Array(32768);
         for (var i = 0; i < n; i++) {
             var p = rgb[i], r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
-            if (r >= 250 && g >= 250 && b >= 250) { labels[i] = -1; continue; }
+            if (img.alpha && img.alpha[i] <= 0) { labels[i] = -1; continue; }
             var key = ((r >> 3) << 10) | ((g >> 3) << 5) | (b >> 3);
             var lab = cache[key];
             if (lab === undefined) {
@@ -1238,7 +1288,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         var isContent = new Array(n), lum = new Array(n);
         for (i = 0; i < n; i++) {
             var p = rgb[i], r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
-            var on = (r < 250 || g < 250 || b < 250) ? 1 : 0;
+            var on = (!img.alpha || img.alpha[i] > 0) ? 1 : 0;
             isContent[i] = on; if (on) contentN++;
             lum[i] = (r * 299 + g * 587 + b * 114) / 1000;
         }
@@ -1266,7 +1316,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         }
         /* 脸锚点: 上半部、尺寸合理的皮肤色区域中取"最大"者。
          * 位置/大小限制可排除线稿层里偶然出现的肉色小块(它们会让整层误判为人物) */
-        var faceReg = null, faceBest = 0;
+        var faceReg = null, faceBest = 0, faceConfidence = 0;
         for (var ri = 0; ri < parts.regions.length; ri++) {
             var rg = parts.regions[ri], s = st[rg.id];
             var hv = rgb2hsv(rg.r, rg.g, rg.b);
@@ -1277,11 +1327,28 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
             if ((s.sy / s.area) / h > 0.5) continue;             // 脸一般在上半部
             var aspF = (rg.x1 - rg.x0 + 1) / (rg.y1 - rg.y0 + 1);
             if (aspF < 0.45 || aspF > 1.8) continue;             // 脸大致是方的(排除细长的"岩石/木纹")
-            if (s.area > faceBest) { faceBest = s.area; faceReg = rg; }
+            var fw0 = rg.x1-rg.x0+1, fh0 = rg.y1-rg.y0+1;
+            var fill = s.area / (fw0 * fh0), features = 0, featureN = 0, surround = 0, surroundN = 0;
+            for (var fy = Math.max(0, Math.floor(rg.y0-fh0*.4)); fy <= Math.min(h-1, rg.y1); fy++) {
+                for (var fx = Math.max(0, Math.floor(rg.x0-fw0*.3)); fx <= Math.min(w-1, Math.ceil(rg.x1+fw0*.3)); fx++) {
+                    var fp = fy*w+fx;
+                    if (!isContent[fp]) continue;
+                    if (fx >= rg.x0 && fx <= rg.x1 && fy >= rg.y0 && fy <= rg.y0+fh0*.75) {
+                        featureN++; if (lum[fp] < 110) features++;
+                    } else { surroundN++; if (lum[fp] < 130) surround++; }
+                }
+            }
+            var featureRatio = features / Math.max(1, featureN);
+            var surroundRatio = surround / Math.max(1, surroundN);
+            var evidence = featureRatio >= .015 && featureRatio < .35 &&
+                (surroundRatio >= .08 || featureRatio >= .045) && fill < .995 && fill > .2;
+            if (mode !== 'character' && !evidence) continue;
+            var score = s.area * (evidence ? 2 : 1);
+            if (score > faceBest) { faceBest = score; faceReg = rg; faceConfidence = evidence ? 0.8 : 0.35; }
         }
         var useChar = (mode === 'character') || ((mode === 'auto' || !mode) && !!faceReg);
         var head = null, faceCx = 0, faceW = 1, headFW = 1, headFH = 1;
-        if (useChar) {
+        if (useChar && faceReg) {
             var fw = faceReg.x1 - faceReg.x0, fh = faceReg.y1 - faceReg.y0;
             head = {
                 x0: faceReg.x0 - 0.6 * fw, x1: faceReg.x1 + 0.6 * fw,
@@ -1317,13 +1384,13 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
                 var ey1 = faceReg.y1 + 3.5 * headFH;
                 inBody = (rg.x1 >= ex0 && rg.x0 <= ex1 && rg.y0 <= ey1);
             }
-            /* 脸部/头发/线稿在人物与场景模式下都适用(场景里也可能有人) */
+            /* 线稿适用于所有模式；脸部、皮肤与头发仅在人物规则启用时分类 */
             if (thin > 0.85 && frac < 0.1) return '轮廓线稿';               // 极细的线(不论明暗, 浅色线稿也算)
             if (thin > 0.72 && isDark && frac < 0.1) return '轮廓线稿';     // 较粗但很深的线
-            if (isSkin && inHead && frac > 0.0015) return '脸部';
-            if (isSkin && !inHead && inBody && frac > 0.15) return '衣物';           // 头部以下的整块肤色多半是肤色布料
-            if (isSkin && !inHead && inBody && frac > 0.0015) return useChar ? '皮肤' : '其他';
-            if (inHead && !isSkin && (isDark || isBrown) && frac > 0.006) return '头发';
+            if (useChar && isSkin && inHead && frac > 0.0015) return '脸部';
+            if (useChar && isSkin && !inHead && inBody && frac > 0.15) return '衣物';           // 头部以下的整块肤色多半是肤色布料
+            if (useChar && isSkin && !inHead && inBody && frac > 0.0015) return '皮肤';
+            if (useChar && inHead && !isSkin && (isDark || isBrown) && frac > 0.006) return '头发';
             if (useChar) {
                 if ((isGold || (hv.s > 0.6 && hv.v > 0.6)) && !isBlue && frac < 0.05) return '珠宝装饰';
                 if (frac > 0.02 && inBody && (!head || cyPx > head.y0)) return '衣物';   // 头部以下、身体范围内的块算衣物
@@ -1370,7 +1437,11 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
             var cid = comp[pi];
             if (cid < 0) continue;
             var nm = nameById[cid];
-            if (!nm) continue;
+            if (!nm) {
+                nm = '其他';
+                if (!idx[nm]) { idx[nm] = { name: nm, area: 0, mask: new Array(n) }; out.push(idx[nm]); }
+                idx[nm].area++;
+            }
             idx[nm].mask[pi] = 1;
         }
         var res = [];
@@ -1390,8 +1461,24 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
                 asp: +((r5.x1 - r5.x0 + 1) / (r5.y1 - r5.y0 + 1)).toFixed(2) });
         }
         dbg.sort(function (a, b) { return b.frac - a.frac; });
-        return { parts: res, contentN: contentN, useChar: useChar, face: faceReg ? { x0: faceReg.x0, y0: faceReg.y0, x1: faceReg.x1, y1: faceReg.y1 } : null, w: w, h: h, debug: dbg.slice(0, 25) };
+        return { parts: res, contentN: contentN, useChar: useChar, faceConfidence: faceConfidence, face: faceReg ? { x0: faceReg.x0, y0: faceReg.y0, x1: faceReg.x1, y1: faceReg.y1 } : null, w: w, h: h, debug: dbg.slice(0, 25) };
     }
+    function prepareSplitClasses(cls, minFrac) {
+        var n = cls.w * cls.h, kept = [], other = { name: '其他', area: 0, frac: 0, mask: new Array(n) };
+        var occupied = new Array(n), i, j;
+        for (i = 0; i < cls.parts.length; i++) {
+            var part = cls.parts[i];
+            if (part.name === '其他' || part.frac < minFrac) { other.area += part.area; continue; }
+            kept.push(part);
+            for (j = 0; j < n; j++) if (part.mask[j]) occupied[j] = 1;
+        }
+        var residual = false;
+        for (j = 0; j < n; j++) if (!occupied[j]) { other.mask[j] = 1; residual = true; }
+        other.frac = cls.contentN ? other.area / cls.contentN : 0;
+        if (residual) kept.push(other);
+        return kept;
+    }
+
     /* 24 位 BMP 写入: 白形状 + 黑底(PS 打开后 载入通道=白形状选区)。
      * 注意: ExtendScript 里字符串 += 与 fromCharCode.apply 都很慢, 这里按"行程"拼行 + join 汇总 */
     function writeMaskBMP(f, w, h, mask) {
@@ -1435,11 +1522,28 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
     /* 完整拆分(实验性): 分析 → 写掩码 → 在源文档里建子层, 原层变组+隐藏备份。
      * 外层负责关闭交互对话框: 渲染/合并等命令在个别状态下会弹错误框卡住流程。 */
     function splitLayer(srcDoc, layer, reuse, opts) {
-        var oldDialogs = app.displayDialogs;
+        var oldDialogs = app.displayDialogs, history = srcDoc.activeHistoryState;
+        var activeDoc = app.activeDocument, channels = srcDoc.activeChannels;
+        var previousRunner = ZG.__runSplit, result = null, splitError = null;
         try { app.displayDialogs = DialogModes.NO; } catch (eD0) {}
         try {
-            return splitLayerInner(srcDoc, layer, reuse, opts);
+            ZG.__runSplit = function () {
+                try { result = splitLayerInner(srcDoc, layer, reuse, opts); } catch (e) { splitError = e; }
+            };
+            app.activeDocument = srcDoc;
+            // One history step keeps the rollback state from being evicted by many masks.
+            srcDoc.suspendHistory('内容拆分', 'ZG.__runSplit()');
+            if (splitError) throw splitError;
+            if (!result) throw new Error('拆分未返回结果');
+            if (!result.ok) srcDoc.activeHistoryState = history;
+            return result;
+        } catch (eSplit) {
+            try { srcDoc.activeHistoryState = history; } catch (eRollback) {}
+            return { ok: false, err: eSplit.message || String(eSplit) };
         } finally {
+            if (previousRunner) ZG.__runSplit = previousRunner; else delete ZG.__runSplit;
+            try { app.activeDocument = srcDoc; srcDoc.activeChannels = channels; } catch (eChannels) {}
+            try { app.activeDocument = activeDoc; } catch (eActive) {}
             try { app.displayDialogs = oldDialogs; } catch (eD1) {}
         }
     }
@@ -1451,8 +1555,8 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         var img = renderLayerSmallRGB(srcDoc, layer, reuse, opts.longSide || 256);
         if (!img.ok) return { ok: false, err: img.err || '渲染失败' };
         tick('render');
-        var centers = kmeansSmall(img.rgb, img.w * img.h, opts.k || 10, 8);
-        if (!centers) return { ok: false, err: '像素太少' };
+        var centers = kmeansSmall(img.rgb, img.w * img.h, opts.k || 10, 8, 0, img.alpha);
+        if (!centers) return { ok: false, err: '图层没有可见内容' };
         tick('cluster');
         var parts = buildParts(img, centers, 8);
         tick('regions');
@@ -1462,56 +1566,69 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         for (var cli = 0; cli < cls.parts.length; cli++) clsList.push({ name: cls.parts[cli].name, frac: cls.parts[cli].frac });
         var W = img.srcW, H = img.srcH;
         var minFrac = (typeof opts.minClassFrac === 'number') ? opts.minClassFrac : 0.004;
+        var classes = prepareSplitClasses(cls, minFrac);
         var subs = [], made = [], errors = [];
         var maskMs = {};
         function mTick(k, t) { maskMs[k] = (maskMs[k] || 0) + (new Date().getTime() - t); }
-        for (var ci = 0; ci < cls.parts.length; ci++) {
-            var cl = cls.parts[ci];
-            if (cl.frac < minFrac) continue;
+        for (var ci = 0; ci < classes.length; ci++) {
+            var cl = classes[ci];
             var mf = new File(Folder.temp.fsName + '/ZG_splitmask_' + ci + '_' + String(new Date().getTime()) + '.bmp');
             var tS = new Date().getTime();
             if (!writeMaskBMP(mf, img.w, img.h, cl.mask)) { errors.push(cl.name + ': 掩码写出失败'); continue; }
             mTick('写BMP', tS);
+            var md = null, ch = null, channelAnchor = null;
             try {
                 var stage2 = '打开掩码';
                 tS = new Date().getTime();
-                var md = app.open(mf);
+                md = app.open(mf);
                 mTick('开图', tS); tS = new Date().getTime();
-                stage2 = '放大掩码'; md.resizeImage(W, H, md.resolution, ResampleMethod.BILINEAR);
+                stage2 = '放大掩码'; md.resizeImage(W, H, md.resolution, ResampleMethod.NEARESTNEIGHBOR);
                 mTick('放大', tS); tS = new Date().getTime();
                 stage2 = '复制掩码'; md.selection.selectAll(); md.selection.copy();
                 mTick('复制', tS); tS = new Date().getTime();
-                md.close(SaveOptions.DONOTSAVECHANGES);
+                md.close(SaveOptions.DONOTSAVECHANGES); md = null;
                 mTick('关图', tS); tS = new Date().getTime();
                 stage2 = '切回源文档'; app.activeDocument = srcDoc;
-                stage2 = '建通道'; var ch = srcDoc.channels.add();
+                // Photoshop 2020 cannot paste into an alpha channel while a group is active.
+                if (srcDoc.activeLayer.typename === 'LayerSet') channelAnchor = srcDoc.artLayers.add();
+                stage2 = '建通道'; ch = srcDoc.channels.add();
                 mTick('建通道', tS); tS = new Date().getTime();
                 stage2 = '粘贴到通道'; srcDoc.activeChannels = [ch]; srcDoc.paste();
                 mTick('粘贴', tS); tS = new Date().getTime();
-                stage2 = '回到RGB'; srcDoc.activeChannels = [srcDoc.channels[0], srcDoc.channels[1], srcDoc.channels[2]];
+                stage2 = '回到RGB'; srcDoc.activeChannels = srcDoc.componentChannels;
                 mTick('回RGB', tS); tS = new Date().getTime();
                 stage2 = '载入选区'; srcDoc.selection.load(ch, SelectionType.REPLACE);
                 mTick('载入选区', tS); tS = new Date().getTime();
                 stage2 = '删通道'; try { ch.remove(); } catch (eC) {}
                 mTick('删通道', tS); tS = new Date().getTime();
+                if (channelAnchor) { channelAnchor.remove(); channelAnchor = null; }
                 stage2 = '复制层'; var sub = layer.duplicate();
+                subs.push(sub);
+                srcDoc.activeLayer = sub;
+                if (sub.typename === 'LayerSet') { sub = sub.merge(); subs[subs.length-1] = sub; }
+                else if (sub.kind !== LayerKind.NORMAL) sub.rasterize(RasterizeType.ENTIRELAYER);
                 sub.name = cl.name;
                 mTick('复制层', tS); tS = new Date().getTime();
                 stage2 = '反选'; srcDoc.activeLayer = sub; srcDoc.selection.invert();
                 mTick('反选', tS); tS = new Date().getTime();
                 /* 清除选区像素: ArtLayer.clear() 会整层清空(不理会选区), 必须用 编辑→剪切 */
-                stage2 = '剪切'; executeAction(c('cut '), undefined, DialogModes.NO);
+                stage2 = '剪切';
+                var hasOutside = false;
+                try { var outsideBounds = srcDoc.selection.bounds; hasOutside = true; } catch (eNoOutside) {}
+                if (hasOutside) executeAction(c('cut '), undefined, DialogModes.NO);
                 mTick('剪切', tS); tS = new Date().getTime();
                 try { srcDoc.selection.deselect(); } catch (eD) {}
-                subs.push(sub);
                 made.push({ name: cl.name, frac: cl.frac });
             } catch (eP) {
                 try { srcDoc.selection.deselect(); } catch (eD2) {}
                 errors.push(cl.name + ' @' + stage2 + ': ' + (eP && eP.message ? eP.message : String(eP)));
             }
+            if (md) { try { md.close(SaveOptions.DONOTSAVECHANGES); } catch (eMD) {} }
+            if (ch) { try { app.activeDocument = srcDoc; ch.remove(); } catch (eCH) {} }
+            if (channelAnchor) { try { channelAnchor.remove(); } catch (eAnchor) {} }
             try { mf.remove(); } catch (eR) {}
         }
-        if (!subs.length) return { ok: false, err: '没有可拆分的类别', errors: errors, classes: clsList, contentN: cls.contentN, ms: ms, maskMs: maskMs };
+        if (errors.length || !subs.length) return { ok: false, err: '没有可拆分的类别', errors: errors, classes: clsList, contentN: cls.contentN, ms: ms, maskMs: maskMs };
         tick('masks');
         ms.maskDetail = maskMs;
         /* 原层 → 组: 组名沿用原层名, 子层入组, 原层隐藏作备份放组内最底 */
@@ -1522,10 +1639,10 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
             grp.name = grpName;
             /* 组必须回到原图层的位置(否则会跑到图层栈最前, 后续折光层序全错) */
             try { grp.move(layer, ElementPlacement.PLACEBEFORE); }
-            catch (eMv) { try { plog('警告: 拆分组归位失败(组会留在最前): ' + (eMv && eMv.message ? eMv.message : String(eMv))); } catch (eP2) {} }
-            for (var si = 0; si < subs.length; si++) moveIntoGroup(srcDoc, subs[si], grp);
+            catch (eMv) { throw new Error('拆分组无法归回原图层位置'); }
+            for (var si = 0; si < subs.length; si++) if (!moveIntoGroup(srcDoc, subs[si], grp)) throw new Error('子层归组失败');
+            if (!moveIntoGroup(srcDoc, layer, grp)) throw new Error('原始备份归组失败');
             layer.visible = false;
-            moveIntoGroup(srcDoc, layer, grp);
         } catch (eG) {
             return { ok: false, err: '建组失败: ' + (eG && eG.message ? eG.message : String(eG)), made: made };
         }
@@ -1583,18 +1700,20 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
             try { reuse.doc.close(SaveOptions.DONOTSAVECHANGES); } catch (eC) {}   // 复位失败: 关掉重建
             reuse.doc = null;
         }
-        var t = null;
+        var t = null, createError = '', duplicateError = '';
         try {
             t = app.documents.add(doc.width, doc.height, doc.resolution,
                 'ZG_region_sample', NewDocumentMode.RGB, DocumentFill.TRANSPARENT);
         } catch (eNew) {
+            createError = eNew.message || String(eNew);
+            if (eNew.number === 8007) throw eNew; // Preserve Photoshop cancellation.
             try {   // 退路: 用源文档的合并副本当临时文档
                 app.activeDocument = doc;
                 t = doc.duplicate('ZG_region_sample', true);
                 t.activeLayer.name = 'ZG_base';
-            } catch (eDup) { t = null; }
+            } catch (eDup) { t = null; duplicateError = eDup.message || String(eDup); }
         }
-        if (!t) throw new Error('无法建立取样临时文档(Photoshop 报「没有足够空间停放新文档」；可在首选项里关闭「以选项卡方式打开文档」后重试)');
+        if (!t) throw new Error('无法建立取样临时文档；新建失败: ' + createError + '；合并副本失败: ' + duplicateError);
         reuse.doc = t;
         tryResetVerified(t);
         return t;
@@ -2394,11 +2513,30 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         if (r < cfg.linePx / 2) r = cfg.linePx / 2;
         var half = cfg.linePx / 2, polys = [], row = 0;
         var G = cfg.regionGrid;
+        if (!(cell > 0) || !isFinite(cell) || !isFinite(r) || !isFinite(half)) throw new Error('点阵参数无效');
+        var template = circleRibbon(0, 0, r, half), nodeCount = template.length;
+        var candidateCount = 0, candidateRow = 0;
+        plog('点阵预检: 步距=' + cell.toFixed(3) + 'px 单点节点=' + nodeCount + ' 预算=250000节点');
+        for (var yy = b.y0; yy < b.y1; yy += cell) {
+            var phase = (candidateRow % 2) * cell / 2;
+            for (var xx = b.x0 + phase; xx < b.x1; xx += cell) {
+                if (G && gridRectOutside(G, xx-r-half, yy-r-half, xx+r+half, yy+r+half)) continue;
+                candidateCount++;
+                if (candidateCount * nodeCount > 250000 || candidateCount > 60000)
+                    throw new Error('点阵预检超过安全预算: 至少 ' + candidateCount + ' 个候选点 / ' + (candidateCount*nodeCount) + ' 节点。请缩小本层区域、分区域生成或手动加大间距；未自动改变疏密、未截断纹样。边界候选按保守预算计入。');
+            }
+            candidateRow++;
+            if (candidateRow % 32 === 0) plog('点阵预检进度: 行=' + candidateRow + ' 候选=' + candidateCount);
+        }
+        plog('点阵预检通过: 候选=' + candidateCount + ' 节点上限=' + (candidateCount*nodeCount));
         for (var y = b.y0; y < b.y1; y += cell) {
             var off = (row % 2) * cell / 2;
             for (var x = b.x0 + off; x < b.x1; x += cell) {
                 if (G && gridRectOutside(G, x - r - half, y - r - half, x + r + half, y + r + half)) continue;
-                polys.push(circleRibbon(x, y, r, half));
+                var dot = [];
+                for (var di = 0; di < template.length; di++) dot.push([x + template[di][0], y + template[di][1]]);
+                dot._bb = [x-r-half, y-r-half, x+r+half, y+r+half];
+                polys.push(dot);
             }
             row++;
         }
@@ -2433,8 +2571,8 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
      * 现改为"细网格奇偶栅格":
      *   1) 区域子路径的每条线段按 DDA 写入细网格, 同时把线段记进它经过的每个格子;
      *   2) 逐行扫描线在格心求奇偶(区域外→内翻转) → 每格的"格心内外";
-     *   3) 查询任意点: 若所在格没有线段 → 直接用格心奇偶; 若有线段 → 从格心到该点连一段线,
-     *      数它与格内线段的交叉次数, 奇偶翻转即得 —— 与逐点 even-odd 数学等价(测度零差异);
+     *   3) 查询任意点: 无边界格用格心奇偶；边界格用所在行的线段做半开区间射线判定，
+     *      避免格心恰在边界/顶点时漏算交点。
      *   4) 多边形先用面积和(前缀和)O(1) 判断"包围盒内是否全是没有线段的格子", 是则整块一次判定。
      * 结果与原逐点采样一致(不降生成质量), 大层从几分钟降到几秒。 */
     function segIntersect(ax, ay, bx, by, cx, cy, dx2, dy2) {
@@ -2450,6 +2588,13 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         var cell = Math.max(4, cellPx || 12);
         var cols = Math.max(1, Math.ceil((bb[2] - bb[0]) / cell) + 1);
         var rows = Math.max(1, Math.ceil((bb[3] - bb[1]) / cell) + 1);
+        // ExtendScript slows dramatically for large flat arrays; coarsening the index
+        // does not simplify the actual boundary segments used by parity queries.
+        while ((cols + 1) * (rows + 1) > 65536) {
+            cell *= 1.25;
+            cols = Math.max(1, Math.ceil((bb[2] - bb[0]) / cell) + 1);
+            rows = Math.max(1, Math.ceil((bb[3] - bb[1]) / cell) + 1);
+        }
         var cellEdges = new Array(cols * rows);
         var rowSegs = new Array(rows), i;
         for (i = 0; i < rows; i++) rowSegs[i] = null;
@@ -2472,14 +2617,15 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
             if (dx !== 0) { tDeltaX = Math.abs(1 / dx); tMaxX = (dx > 0 ? (cx + 1 - x0) : (x0 - cx)) * tDeltaX; }
             if (dy !== 0) { tDeltaY = Math.abs(1 / dy); tMaxY = (dy > 0 ? (cy + 1 - y0) : (y0 - cy)) * tDeltaY; }
             var guard = 0;
-            while (guard++ < 100000) {
+            var maxSteps = Math.abs(ex - cx) + Math.abs(ey - cy) + 1;
+            while (guard++ < maxSteps) {
                 if (cx >= 0 && cy >= 0 && cx < cols && cy < rows) {
                     var gi = cy * cols + cx;
                     if (!cellEdges[gi]) cellEdges[gi] = [];
                     cellEdges[gi].push(ax, ay, bx, by);
                 }
                 if (cx === ex && cy === ey) break;
-                if (tMaxX < tMaxY) { cx += stepX; tMaxX += tDeltaX; }
+                if (cy === ey || (cx !== ex && tMaxX < tMaxY)) { cx += stepX; tMaxX += tDeltaX; }
                 else { cy += stepY; tMaxY += tDeltaY; }
             }
         }
@@ -2520,7 +2666,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
                 sat[(r3 + 1) * w + (c3 + 1)] = sat[r3 * w + (c3 + 1)] + rowSum;
             }
         }
-        return { bb: bb, cell: cell, cols: cols, rows: rows, cellEdges: cellEdges, par: par, sat: sat, w: w };
+        return { bb: bb, cell: cell, cols: cols, rows: rows, cellEdges: cellEdges, rowSegs: rowSegs, par: par, sat: sat, w: w };
     }
     function gridPointInside(G, x, y) {
         var c = Math.floor((x - G.bb[0]) / G.cell), r = Math.floor((y - G.bb[1]) / G.cell);
@@ -2528,11 +2674,17 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         var gi = r * G.cols + c;
         var par = G.par[gi], edges = G.cellEdges[gi];
         if (!edges) return par === 1;
-        var mx = G.bb[0] + (c + 0.5) * G.cell, my = G.bb[1] + (r + 0.5) * G.cell;
-        var crossings = 0;
-        for (var i = 0; i < edges.length; i += 4)
-            if (segIntersect(mx, my, x, y, edges[i], edges[i + 1], edges[i + 2], edges[i + 3])) crossings++;
-        return (par ^ (crossings & 1)) === 1;
+        // Half-open ray rule also handles a grid center exactly on an edge/vertex.
+        // Center-to-point strict intersections can miss such crossings.
+        var segs = G.rowSegs[r] || [], parity = 0;
+        for (var i = 0; i < segs.length; i += 4) {
+            var ay = segs[i+1], by = segs[i+3];
+            if ((ay <= y && by > y) || (by <= y && ay > y)) {
+                var hitX = segs[i] + (y-ay)*(segs[i+2]-segs[i])/(by-ay);
+                if (hitX < x) parity ^= 1;
+            }
+        }
+        return parity === 1;
     }
     /* 矩形是否完全在区域外: 只在"范围内没有任何线段格、且格心奇偶=外"时返回 true。
      * 生成器用它跳过区域外的元素 —— 这些元素本来也会被裁剪丢弃, 输出完全一致。 */
@@ -2642,8 +2794,9 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
             var dx = b[0] - a[0], dy = b[1] - a[1], l = Math.sqrt(dx * dx + dy * dy);
             en.push(l < 1e-9 ? [0, 0] : [-dy / l, dx / l]);
         }
-        var eps = 0.5;
-        var sign = pointInPoly([base[0][0] + en[0][0] * eps, base[0][1] + en[0][1] * eps], base) ? 1 : -1;
+        // A vertex-normal probe can land ON the adjacent edge and choose outward.
+        // Winding determines inward normals consistently for both contour directions.
+        var sign = signedArea(base) >= 0 ? 1 : -1;
         var offsets = [];
         for (var k = 0; k < n; k++) {
             var np = en[(k - 1 + n) % n], nn = en[k];
@@ -2664,6 +2817,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         for (i = 0; i < polyList.length; i++) { var a = signedArea(polyList[i]); if (Math.abs(a) > bestA) { bestA = Math.abs(a); refSign = (a >= 0) ? 1 : -1; } }
         if (bestA < 1) return [];
         var half = cfg.linePx / 2, step = cfg.linePx + cfg.gapMidPx, maxRings = 400;
+        var contourPoints = 0;
         var maxBase = 400;   // 环基线点数上限(offsetPolyline 后翻倍, 需低于 Photoshop 单子路径 1000 点上限)
         for (i = 0; i < polyList.length; i++) {
             var a = signedArea(polyList[i]); if (a === 0) continue;
@@ -2685,6 +2839,9 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
                 if (ra * baseArea <= 0) break;                       // 反转塌陷
                 if (Math.abs(ra) >= prevArea - 1e-6) break;          // 不再收缩
                 if (Math.abs(ra) < step * step) break;               // 中心过小
+                contourPoints += ring.length * 2;
+                if (contourPoints > 250000 || polys.length >= 60000)
+                    throw new Error('轮廓纹生成超过安全预算（250000节点），请拆分区域或手动加大间距；未截断纹样');
                 polys.push(offsetPolyline(ring, half));
                 prevArea = Math.abs(ra); d += step; ringCount++;
             }
@@ -2704,7 +2861,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         var wpx = config.widthPx, hpx = config.heightPx, ppi = config.ppi;
         var ts = stamp();
 
-        function log(m) { report.push(m); }
+        function log(m) { report.push(m); if (String(m).indexOf('NOLINES') === 0) plog(m); }
 
         var outFolderEarly = new Folder(config.outputDir);
         if (!outFolderEarly.exists) { try { outFolderEarly.create(); } catch (e) {} }
@@ -2964,7 +3121,9 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
                     var mbG = subsBBox(maskSubs);
                     if (mbG) {
                         var cellG = Math.max(16, Math.ceil(Math.max(mbG[2] - mbG[0], mbG[3] - mbG[1]) / 256));
+                        plog('开始区域索引: 子路径=' + maskSubs.length + ' cell=' + cellG);
                         regionGrid = buildParityGrid(maskSubs, cellG);
+                        plog('区域索引完成: ' + regionGrid.cols + 'x' + regionGrid.rows);
                     }
                     cfg.regionGrid = regionGrid;
                 }
@@ -2973,6 +3132,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
                     var anF = (L.analysis && L.analysis.field) ? L.analysis : analyzeLayer(src, layer, analysisReuse);
                     if (anF && anF.ok && anF.field) cfg.flowField = anF.field;
                 }
+                plog('开始纹样几何: ' + pattern);
                 if (pattern === 'parallel' || pattern === 'facet') polys = genFacet(b, cfg);
                 else if (pattern === 'flow') polys = genFlow(b, cfg);
                 else if (pattern === 'content_flow') polys = genContentFlow(b, cfg);
@@ -3004,6 +3164,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
                     throw new Error(srcPath + ': 纹样 ' + pattern + ' 为设计意图, 宏内尚未实现, 请按《工作流》手工制作。');
                 else throw new Error(srcPath + ': 未知纹样 ' + pattern);
 
+                plog('纹样几何返回: 候选多边形=' + polys.length);
                 polys = normalizePolys(polys);   // 压到 Photoshop 单子路径 1000 点上限内
                 var tGen1 = new Date().getTime();
                 if (!polys.length) { log('NOLINES 区域过小未产生线, 跳过: ' + srcPath); continue; }
@@ -3228,6 +3389,7 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
 
             return { count: made, failed: failed, report: report, psd: psdFile.fsName };
         } catch (e) {
+            plog('终止: ' + stage + ' | ' + (e && e.message ? e.message : String(e)));
             throw new Error(stage + ' 失败: ' + (e && e.message ? e.message : String(e)));
         } finally {
             if (sampleReuse && sampleReuse.doc) {
@@ -3271,12 +3433,16 @@ var ZG_CORE_VERSION = '2026-09-18c';   // 便于在 zg_progress.txt 里确认实
         gridPointInside: gridPointInside,
         genScale: genScale,
         genDots: genDots,
+        genContour: genContour,
+        ensureTempDoc: ensureTempDoc,
+        gridRectOutside: gridRectOutside,
         circleRibbon: circleRibbon,
         offsetPolyline: offsetPolyline,
         renderLayerSmallRGB: renderLayerSmallRGB,
         kmeansSmall: kmeansSmall,
         buildParts: buildParts,
         classifyParts: classifyParts,
+        prepareSplitClasses: prepareSplitClasses,
         writeMaskBMP: writeMaskBMP,
         splitLayer: splitLayer,
         getRegionSubs: getRegionSubs,
