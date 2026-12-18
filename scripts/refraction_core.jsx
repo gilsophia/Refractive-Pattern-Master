@@ -2,7 +2,7 @@
  * 由 generate_refraction.jsx (job.json 模式) 与 generate_refraction_gui.jsx (手动分配模式) 通过 $.evalFile 共用。
  * 不包含 UI 与 JSON 解析, 只暴露 ZG.generate / ZG.collectLayers 等。 */
 var ZG = {};
-var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实际运行的版本
+var ZG_CORE_VERSION = '2026-12-15c';   // 便于在 zg_progress.txt 里确认实际运行的版本
 
 (function () {
     var c = charIDToTypeID, s = stringIDToTypeID;
@@ -114,105 +114,133 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         }
         return out;
     }
-    // 把带曲线的子路径展平成折线(压缩前用), 每段取 5 个采样点
+    function polysBBox(polys) {
+        var b = [1e18, 1e18, -1e18, -1e18], n = 0;
+        for (var i = 0; i < polys.length; i++) {
+            var p = polys[i];
+            for (var j = 0; j < p.length; j++) {
+                var x = p[j][0], y = p[j][1]; n++;
+                if (x < b[0]) b[0] = x; if (x > b[2]) b[2] = x;
+                if (y < b[1]) b[1] = y; if (y > b[3]) b[3] = y;
+            }
+        }
+        return n ? b : null;
+    }
+    /* 形状层包围盒校验: 只要求"实际结果 ≈ 生成几何", 不拿画布尺寸当上限。
+     * 同心/涡旋/扇形等按 maxDistFrom 生成的圆环本来就会超出画布(由区域蒙版裁切),
+     * 旧版用 wpx*2 判越界会把这类正常形状误判成 pixel/point 换算错误(602x1819 画布实测)。 */
+    function boundsNear(actual, expected, tolPx) {
+        if (!actual || !expected) return false;
+        var tol = Math.max(2, tolPx || 0);
+        return Math.abs(actual[0] - expected[0]) <= tol &&
+            Math.abs(actual[1] - expected[1]) <= tol &&
+            Math.abs(actual[2] - expected[2]) <= tol &&
+            Math.abs(actual[3] - expected[3]) <= tol;
+    }
+    // 只为区域索引和轮廓纹展开曲线。用于 Photoshop 裁切的原始手柄始终保留。
     function flattenSubPoly(sub) {
         var src = sub.entireSubPath, n = src.length, poly = [];
         for (var i = 0; i < n; i++) {
-            var a = src[i];
-            poly.push([a.anchor[0], a.anchor[1]]);
-            if (!sub.closed && i === n - 1) break;
-            var nb = src[(i + 1) % n], c1 = a.rightDirection, c2 = nb.leftDirection, p1 = nb.anchor;
-            for (var k = 1; k < 6; k++) {
-                var t = k / 6, mt = 1 - t;
-                poly.push([
-                    mt * mt * mt * a.anchor[0] + 3 * mt * mt * t * c1[0] + 3 * mt * t * t * c2[0] + t * t * t * p1[0],
-                    mt * mt * mt * a.anchor[1] + 3 * mt * mt * t * c1[1] + 3 * mt * t * t * c2[1] + t * t * t * p1[1]
-                ]);
+            var a = src[i], p = a.anchor;
+            poly.push([p[0], p[1]]);
+            if (sub.closed === false && i === n - 1) break;
+            var next = src[(i + 1) % n], q = next.anchor;
+            var u = a.rightDirection || p, v = next.leftDirection || q;
+            if (u[0] === p[0] && u[1] === p[1] && v[0] === q[0] && v[1] === q[1]) continue;
+            // 三次曲线的二阶导数上界控制弦误差，长弧多采点。
+            var bend = Math.max(Math.abs(p[0]-2*u[0]+v[0]), Math.abs(p[1]-2*u[1]+v[1]),
+                                Math.abs(q[0]-2*v[0]+u[0]), Math.abs(q[1]-2*v[1]+u[1]));
+            var steps = clamp(Math.ceil(Math.sqrt(4 * bend)), 2, 128);
+            for (var k = 1; k < steps; k++) {
+                var t = k / steps, m = 1 - t;
+                poly.push([m*m*m*p[0]+3*m*m*t*u[0]+3*m*t*t*v[0]+t*t*t*q[0],
+                           m*m*m*p[1]+3*m*m*t*u[1]+3*m*t*t*v[1]+t*t*t*q[1]]);
             }
         }
         return poly;
     }
-    function limitSub(sub) {
-        if (sub.entireSubPath.length <= MAX_SUB_POINTS) return sub;
-        var poly = limitPoly(flattenSubPoly(sub), MAX_SUB_POINTS), pts = [];
-        for (var i = 0; i < poly.length; i++) {
-            var pi = new PathPointInfo();
-            pi.kind = PointKind.CORNERPOINT;
-            pi.anchor = poly[i]; pi.leftDirection = poly[i]; pi.rightDirection = poly[i];
-            pts.push(pi);
+    function regionLoops(subs) {
+        if (!subs._loops) {
+            var loops = [];
+            for (var i = 0; i < subs.length; i++) loops.push(flattenSubPoly(subs[i]));
+            subs._loops = loops;
         }
-        var si = new SubPathInfo();
-        si.closed = sub.closed; si.operation = sub.operation; si.entireSubPath = pts;
-        return si;
+        return subs._loops;
     }
-    /* 子路径的近似面积(px², 有符号: 正负代表环绕方向, 即外框/洞)与周长。
-     * 只按锚点算, 忽略贝塞尔控制点 —— 用于筛碎片足够, 不做几何交付。 */
-    function subSignedArea(sub) {
-        var pts = sub.entireSubPath, n = pts.length, s = 0;
-        if (n < 3) return 0;
-        for (var i = 0; i < n; i++) {
-            var a = pts[i].anchor, b = pts[(i + 1) % n].anchor;
-            s += a[0] * b[1] - b[0] * a[1];
-        }
-        return s / 2;
+    // DOM pathItems.add 有子路径/锚点限制。大型蒙版直接转移同尺寸文档的原生工作路径，
+    // 避免按面积截断散岛、细长部位或孔洞，第一次相减和最终挂蒙版走相同逻辑。
+    function needsNativePath(subs) {
+        if (subs.length > MAX_SUBPATHS) return true;
+        for (var i = 0; i < subs.length; i++)
+            if (subs[i].entireSubPath.length > MAX_SUB_POINTS) return true;
+        return false;
     }
-    function subPerimeter(sub) {
-        var pts = sub.entireSubPath, n = pts.length, p = 0;
-        for (var i = 0; i < n; i++) {
-            var a = pts[i].anchor, b = pts[(i + 1) % n].anchor;
-            p += Math.sqrt((b[0] - a[0]) * (b[0] - a[0]) + (b[1] - a[1]) * (b[1] - a[1]));
-        }
-        return p;
+    function workPathRef() {
+        var ref = new ActionReference();
+        ref.putProperty(c('Path'), s('workPath'));
+        return ref;
     }
-    /* 把子路径压进 Photoshop 单条路径上限(1000 条子路径)。
-     * 按 |面积| 从大到小保留: 外框的面积必然大于它内部的洞, 所以按面积取前 N 条
-     * 不会出现「洞留下、外框被丢」把蒙版填反的错。
-     * 旧写法按节点数排序, 在大区域上是灾难: 4 点的大块被丢、5 点的碎屑留下。
-     * 实测 007 母版里 卡面 / background / bg-woods / inner / human / queen 等 11 个组的
-     * 蒙版子路径数都恰好 900(截断上限), 蒙版碎成噪点。 */
-    function limitSubs(subs) {
-        var out = [], i;
-        for (i = 0; i < subs.length; i++) out.push(limitSub(subs[i]));
-        if (out.length <= MAX_SUBPATHS) return out;
-        var arr = [];
-        for (i = 0; i < out.length; i++) arr.push({ s: out[i], a: Math.abs(subSignedArea(out[i])) });
-        arr.sort(function (x, y) { return y.a - x.a; });
-        var kept = [];
-        for (i = 0; i < MAX_SUBPATHS; i++) kept.push(arr[i].s);
-        return kept;
+    function findWorkPath(doc) {
+        for (var i = 0; i < doc.pathItems.length; i++)
+            if (doc.pathItems[i].kind === PathKind.WORKPATH) return doc.pathItems[i];
+        throw new Error('未找到工作路径');
     }
-    /* 蒙版裁切边界简化(只在子路径数超过 Photoshop 单条路径上限时才动手, 不超上限就原样保留):
-     * 先丢掉放不下「线宽+密隙」一个重复单元的碎屑(面积 < 单元², 或平均宽度 2A/P < 单元) ——
-     * 这类碎片是布尔相减与路径容差留下的毛边, 留着只会让蒙版变成噪点、让 Photoshop 卡在建路径上;
-     * 若还超上限, 再按 |面积| 保留最大的 MAX_SUBPATHS 条。
-     * 面积与平均宽度都按「包含关系」单调(外框 > 洞), 不会错配岛/洞。 */
-    function simplifyMaskSubs(subs, cfg) {
-        var out = [], i;
-        if (subs.length <= MAX_SUBPATHS) {
-            for (i = 0; i < subs.length; i++) out.push(limitSub(subs[i]));
-            return { subs: out, dropped: 0, areaKept: 0, areaAll: 0 };
+    function readRegionDOM(wp, doc) {
+        var subs = subInfosFromPath(wp, doc);
+        if (needsNativePath(subs)) subs._native = executeActionGet(workPathRef()).getObjectValue(s('pathContents'));
+        return subs;
+    }
+    function addRegionPath(doc, name, subs) {
+        if (!needsNativePath(subs)) return doc.pathItems.add(name, subsPxToPt(doc, subs));
+        if (!subs._native) throw new Error('大型区域缺少原生路径，未截断蒙版');
+        var desc = new ActionDescriptor();
+        desc.putReference(c('null'), workPathRef());
+        desc.putObject(c('T   '), c('Path'), subs._native);
+        executeAction(c('setd'), desc, DialogModes.NO);
+        var wp = findWorkPath(doc);
+        if (wp.subPathItems.length !== subs.length) {
+            wp.remove();
+            throw new Error('原生区域路径数量不符，未使用不完整蒙版');
         }
-        var unit = cfg.linePx + cfg.gapDensePx;
-        var minArea = unit * unit, minWidth = unit;
-        var kept = [], dropped = 0, areaKept = 0, areaAll = 0;
-        for (i = 0; i < subs.length; i++) {
-            var a = Math.abs(subSignedArea(subs[i])), per = subPerimeter(subs[i]);
-            areaAll += a;
-            if (a < minArea || (per > 1e-6 && 2 * a / per < minWidth)) { dropped++; continue; }
-            kept.push({ s: subs[i], a: a });
-            areaKept += a;
-        }
-        if (kept.length > MAX_SUBPATHS) {
-            kept.sort(function (x, y) { return y.a - x.a; });
-            for (i = MAX_SUBPATHS; i < kept.length; i++) { dropped++; areaKept -= kept[i].a; }
-            kept = kept.slice(0, MAX_SUBPATHS);
-        }
-        out = [];
-        for (i = 0; i < kept.length; i++) out.push(limitSub(kept[i].s));
-        return { subs: out, dropped: dropped, areaKept: areaKept, areaAll: areaAll };
+        wp.name = name;
+        plog('原生矢量路径完整转移 ' + subs.length + ' 条');
+        return wp;
     }
 
     /* ---------------- DOM 辅助 ---------------- */
+    // With no selection, Photoshop can return the existing blank destination
+    // layer from duplicate(). Verify insertion before reading any pixels.
+    function copySampleLayer(src, layer, dest) {
+        if (src.id===dest.id) throw Error('取样文档与源文档相同');
+        app.activeDocument=src;
+        var count=dest.layers.length, direct=false;
+        try {
+            var selection=new ActionReference();
+            selection.putProperty(s('property'),s('targetLayersIDs'));
+            selection.putEnumerated(s('document'),s('ordinal'),s('targetEnum'));
+            direct=executeActionGet(selection).getList(s('targetLayersIDs')).count!==1;
+        } catch (unsupported) {} // Older hosts may omit targetLayersIDs.
+        if (!direct) {
+            try { layer.duplicate(dest,ElementPlacement.PLACEATBEGINNING); }
+            catch (e) {
+                if (e.number===8007 || dest.layers.length!==count) throw e;
+            }
+        }
+        if (dest.layers.length===count) {
+            // Both IDs are explicit. Do not select a layer in the original PSD.
+            app.activeDocument=src;
+            var args=new ActionDescriptor(),from=new ActionReference(),to=new ActionReference();
+            from.putIdentifier(c('Lyr '),layer.id);
+            to.putIdentifier(c('Dcmn'),dest.id);
+            args.putReference(c('null'),from);
+            args.putReference(c('T   '),to);
+            args.putInteger(c('Vrsn'),5);
+            executeAction(c('Dplc'),args,DialogModes.NO);
+        }
+        app.activeDocument=dest;
+        if (dest.layers.length!==count+1) throw Error('未能单独复制取样图层，请在图层面板中点选该层后重试');
+        return dest.layers[0];
+    }
     function loadTransparency(doc, layer) {
         app.activeDocument = doc;
         var desc = new ActionDescriptor(), ref = new ActionReference();
@@ -225,13 +253,17 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         executeAction(c('setd'), desc, DialogModes.NO);
     }
     /* 图层是否"向下剪贴"到下面一层(剪贴蒙版)。
-     * PS 2020 实测: 图层描述符里是布尔键 'group'(不是 'grouped'), 剪贴层为 true、基底为 false。 */
+     * PS 2020 实测: 图层描述符里是布尔键 'group'(不是 'grouped'), 剪贴层为 true、基底为 false。
+     * 新版 Photoshop 的 DOM 也可能直接暴露 grouped; 两处都查, 避免漏判后把剪贴层单独复制成空层。 */
     function isClippedLayer(layer) {
+        try { if (layer && layer.grouped === true) return true; } catch (eDom) {}
         try {
             var ref = new ActionReference(); ref.putIdentifier(s('layer'), layer.id);
             var d = executeActionGet(ref);
-            return d.hasKey(s('group')) && d.getBoolean(s('group'));
-        } catch (e) { return false; }
+            if (d.hasKey(s('group'))) return d.getBoolean(s('group'));
+            if (d.hasKey(s('grouped'))) return d.getBoolean(s('grouped'));
+        } catch (e) {}
+        return false;
     }
     /* 找剪贴基底: DOM 里 layers[0] 是最上层, 所以"下面一层"是索引增大的方向。
      * 从该层往下找第一个非剪贴层; 同一容器找完还没有, 就向父级继续找(跨组剪贴的少数情况)。 */
@@ -334,8 +366,8 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     for (var k = 0; k < pl.count; k++) {
                         var po = pl.getObjectValue(k);
                         var a = readPointFast(doc, po.getObjectValue(s('anchor')));
-                        var f = readPointFast(doc, po.getObjectValue(s('forward')));
-                        var b = readPointFast(doc, po.getObjectValue(s('backward')));
+                        var f = po.hasKey(s('forward')) ? readPointFast(doc, po.getObjectValue(s('forward'))) : a;
+                        var b = po.hasKey(s('backward')) ? readPointFast(doc, po.getObjectValue(s('backward'))) : a;
                         if (!a || !f || !b) return null;
                         var pi = new PathPointInfo();
                         pi.kind = pointKindFrom(a, f, b);
@@ -349,15 +381,17 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     out.push(si);
                 }
             }
+            if (needsNativePath(out)) out._native = pc;
             return out.length ? out : null;
-        } catch (e) { return null; }
+        } catch (e) { plog('工作路径快速读取失败 ' + e.line + ' ' + e.message); return null; }
     }
     function subsBBox(subs) {
         var b = [1e18, 1e18, -1e18, -1e18], n = 0;
-        for (var i = 0; i < subs.length; i++) {
-            var pts = subs[i].entireSubPath;
+        var loops = regionLoops(subs);
+        for (var i = 0; i < loops.length; i++) {
+            var pts = loops[i];
             for (var j = 0; j < pts.length; j++) {
-                var a = pts[j].anchor; n++;
+                var a = pts[j]; n++;
                 if (a[0] < b[0]) b[0] = a[0]; if (a[0] > b[2]) b[2] = a[0];
                 if (a[1] < b[1]) b[1] = a[1]; if (a[1] > b[3]) b[3] = a[1];
             }
@@ -545,6 +579,9 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
     }
     function validateMasterDoc(doc, expectedGroups, requireRegionMask, wpx, hpx) {
         var shapeCount = 0, patternHosts = 0;
+        /* 同心/涡旋等圆形纹样会超出画布, 由区域蒙版裁切; 这里只防真正的单位换算错误,
+         * 允许画布四周各超出 2 倍对角线(4.17 倍的 px/pt 误差仍会被挡住)。 */
+        var margin = 2 * Math.sqrt(wpx * wpx + hpx * hpx);
         function walk(container, topLevel) {
             for (var gi = 0; gi < container.layerSets.length; gi++) {
                 var group = container.layerSets[gi];
@@ -556,8 +593,10 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                         var layer = group.artLayers[gi2];
                         if (layer.kind !== LayerKind.SOLIDFILL || !hasVectorMask(layer))
                             throw new Error(group.name + '/' + layer.name + ': 检测到像素层或无矢量蒙版图层');
-                        var bd = layer.bounds, l = toNum(bd[0]), t = toNum(bd[1]), r = toNum(bd[2]), b = toNum(bd[3]);
-                        if (l < -wpx || t < -hpx || r > wpx * 2 || b > hpx * 2)
+                        var bd = layer.bounds;
+                        var l = ptToPx(doc, bd[0]), t = ptToPx(doc, bd[1]), r = ptToPx(doc, bd[2]), b = ptToPx(doc, bd[3]);
+                        if (!isFinite(l) || !isFinite(t) || !isFinite(r) || !isFinite(b) ||
+                            l < -margin || t < -margin || r > wpx + margin || b > hpx + margin)
                             throw new Error(group.name + '/' + layer.name + ': 形状边界异常 ' + l + ',' + t + '..' + r + ',' + b);
                         shapeCount++;
                     }
@@ -583,22 +622,23 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         if (found.typename !== 'LayerSet') return null;
         return resolveLayer(found, parts, idx + 1);
     }
-    function collectLayers(container, prefix, out) {
+    function collectLayers(container, prefix, out, parentHidden, parentInk) {
         var i;
         function bnd(l) { try { return l.bounds; } catch (e) { return null; } }
         for (i = 0; i < container.layers.length; i++) {
             var l = container.layers[i];
+            var visible = !parentHidden && l.visible && l.opacity !== 0;
             if (l.typename === 'LayerSet') {
                 /* 后序(子层优先): 先列出组内子层, 再列出组本身。
                  * 这样「避免重叠」按列表顺序累加时, 细节纹样(子层)优先, 组容器只补空隙。 */
                 var p = prefix + l.name;
-                collectLayers(l, p + '/', out);
-                out.push({ layer: l, id: l.id, path: p, name: l.name, type: 'LayerSet', kind: 'LayerSet', visible: l.visible, bounds: bnd(l) });
+                collectLayers(l, p + '/', out, !visible, parentInk || inkName(l.name));
+                out.push({ layer: l, id: l.id, path: p, name: l.name, type: 'LayerSet', kind: 'LayerSet', visible: visible, inkParent: !!parentInk, bounds: bnd(l) });
                 continue;
             }
             var kind = '';
             try { kind = String(l.kind); } catch (e2) {}
-            out.push({ layer: l, id: l.id, path: prefix + l.name, name: l.name, type: l.typename, kind: kind, visible: l.visible, bounds: bnd(l) });
+            out.push({ layer: l, id: l.id, path: prefix + l.name, name: l.name, type: l.typename, kind: kind, visible: visible, inkParent: !!parentInk, bounds: bnd(l) });
         }
     }
     /* 按图层 ID 在整棵图层树里找层: 名字含 '/' 的层(如中文版自动命名的"色相/饱和度/明度 3")
@@ -636,12 +676,12 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
      *   ctx.avoid     = { pattern: true }       → 相邻区域已用的, 优先排除
      *   ctx.avoidFam  = { family: true }        → 相邻区域已用的家族, 次优先排除
      * 这样既保留"名字→语义"的准确度, 又能让每种纹样都有机会被用上, 并且
-     * 相邻区块不撞同一种纹样(地图涂色式差分; 家族表把 parallel/facet 这类近亲算一家)。 */
+     * 相邻区块不撞同一种纹样或同一家族。 */
     var PATTERN_FAMILY = {
-        parallel: 'linear', facet: 'linear', dash_field: 'linear', carbon_fiber: 'linear',
+        parallel: 'linear', facet: 'prism', dash_field: 'linear', carbon_fiber: 'linear',
         zigzag: 'angular', chevron: 'angular', herringbone: 'angular', meander: 'angular', checker: 'angular',
         diamond_lattice: 'lattice', diamond_tri: 'lattice', triangle_lattice: 'lattice', hex_lattice: 'lattice', scale: 'lattice',
-        flow: 'flow', content_flow: 'flow', bilateral_flow: 'flow', short_curve: 'flow',
+        flow: 'flow', bilateral_flow: 'flow', short_curve: 'flow',
         wave: 'wave', ripple: 'wave',
         fan: 'radial', concentric: 'radial', moire_radial: 'radial', petal_rosette: 'radial', vortex: 'radial',
         contour: 'terrain', topographic: 'terrain',
@@ -652,11 +692,11 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         [/脸|face|皮肤|skin|五官|眼睛|眼|口|鼻|唇/i, { skip: true, why: '面部/五官 → 留白' }],
         [/文字|标题|title|logo|签名|水印|text|字/i, { skip: true, why: '文字/签名 → 通常不加纹' }],
         [/宝石|钻石|钻|水晶|晶石|玉|翡翠|玛瑙|珍珠|猫眼|gem|jewel|ruby|sapphire|emerald|opal|pearl|crystal/i, { cands: ['facet', 'fan', 'moire_radial', 'triangle_lattice', 'concentric'], why: '宝石/水晶' }],
-        [/头发|发丝|发束|毛发|hair/i, { cands: ['content_flow', 'flow', 'chevron', 'bilateral_flow', 'short_curve'], why: '头发' }],
+        [/头发|发丝|发束|毛发|hair/i, { cands: ['flow', 'chevron', 'bilateral_flow', 'short_curve'], why: '头发' }],
         [/云|cloud|烟|smoke|雾|气/i, { cands: ['contour', 'topographic', 'wave', 'vortex', 'short_curve'], why: '云/烟/雾' }],
-        [/水|波|浪|海|河|湖|water|wave/i, { cands: ['wave', 'ripple', 'content_flow', 'flow', 'topographic', 'dash_field'], why: '水/波' }],
+        [/水|波|浪|海|河|湖|water|wave/i, { cands: ['wave', 'ripple', 'flow', 'topographic', 'dash_field'], why: '水/波' }],
         [/印花|图案|花样|提花|print|pattern/i, { cands: ['diamond_lattice', 'checker', 'petal_rosette', 'meander', 'scale'], why: '印花/图案' }],
-        [/飘带|丝带|衣|布|裙|袖|袍|cloth|fabric|ribbon|带/i, { cands: ['content_flow', 'flow', 'bilateral_flow', 'wave', 'herringbone'], why: '织物/飘带' }],
+        [/飘带|丝带|衣|布|裙|袖|袍|cloth|fabric|ribbon|带/i, { cands: ['flow', 'bilateral_flow', 'wave', 'herringbone'], why: '织物/飘带' }],
         [/羽|翅|翼|feather|wing/i, { cands: ['feather', 'chevron', 'bilateral_flow', 'scale'], why: '羽翼' }],
         [/花|花瓣|flower|petal|玫瑰|rose/i, { cands: ['petal_rosette', 'contour', 'flow', 'short_curve'], why: '花卉' }],
         [/光环|光晕|光芒|光线|放射|太阳|日轮|ray|sun|halo|星芒|radial/i, { cands: ['fan', 'moire_radial', 'concentric', 'petal_rosette'], why: '光环/太阳' }],
@@ -668,7 +708,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         [/科技|机械|电路|机甲|装甲|蜂巢|honey|tech/i, { cands: ['hex_lattice', 'carbon_fiber', 'checker', 'triangle_lattice', 'dash_field'], why: '科技/机械' }],
         [/金属|金饰|银|铜|铁|钢|珠宝|首饰|戒指|项链|盔甲|metal|gold|silver|iron/i, { cands: ['facet', 'parallel', 'dash_field', 'concentric', 'fan'], why: '金属' }],
         [/石|建筑|墙|砖|building|城堡|岩石/i, { cands: ['facet', 'checker', 'parallel', 'triangle_lattice', 'topographic'], why: '建筑/岩石' }],
-        [/火|焰|燃烧|flame|fire/i, { cands: ['content_flow', 'flow', 'chevron', 'zigzag', 'vortex', 'wave'], why: '火焰' }],
+        [/火|焰|燃烧|flame|fire/i, { cands: ['flow', 'chevron', 'zigzag', 'vortex', 'wave'], why: '火焰' }],
         [/闪电|雷|山形|zigzag/i, { cands: ['zigzag', 'chevron', 'facet'], why: '闪电/山形' }],
         [/冰|雪|霜|ice|snow|frost/i, { cands: ['facet', 'triangle_lattice', 'diamond_lattice', 'hex_lattice'], why: '冰/雪' }],
         [/木|竹|年轮|木纹|wood|bamboo/i, { cands: ['flow', 'topographic', 'wave', 'parallel'], why: '木/竹' }],
@@ -680,14 +720,14 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         [/魔法|法阵|符文|能量|magic|rune|energy/i, { cands: ['concentric', 'petal_rosette', 'ripple', 'vortex'], why: '魔法/能量' }],
         [/地图|地形|山脉|山谷|沙漠|沙丘|map|terrain|dune|mountain/i, { cands: ['topographic', 'contour', 'facet', 'zigzag', 'dot_field'], why: '地图/地形' }],
         [/沙|尘|颗粒|sand|dust/i, { cands: ['dot_field', 'carbon_fiber', 'dash_field', 'wave'], why: '沙/颗粒' }],
-        [/玻璃|镜面|反光|glass|mirror/i, { cands: ['diamond_lattice', 'parallel', 'fan', 'triangle_lattice'], why: '玻璃/反光' }],
+        [/玻璃|镜面|反光|glass|mirror/i, { cands: ['facet', 'diamond_lattice', 'fan', 'triangle_lattice'], why: '玻璃/反光' }],
         [/装饰|花纹|元素|ornament|deco/i, { cands: ['short_curve', 'dot_field', 'petal_rosette', 'diamond_tri', 'dash_field'], why: '装饰元素' }],
         [/阴影|暗部|shadow/i, { cands: ['short_curve', 'dash_field', 'parallel'], why: '阴影/暗部' }],
         [/夜空|星空|星尘|starfield|starry|星/i, { cands: ['dot_field', 'moire_radial', 'vortex', 'dash_field'], why: '星空' }],
         [/极光|aurora|光效|glow/i, { cands: ['moire_radial', 'vortex', 'wave', 'fan'], why: '极光/光效' }],
-        [/天空|sky/i, { cands: ['topographic', 'wave', 'parallel', 'dash_field'], why: '天空' }],
+        [/天空|sky/i, { cands: ['wave', 'facet', 'topographic', 'dash_field'], why: '天空' }],
         [/纺织|编织|格|棋盘|checker|weave|格子/i, { cands: ['herringbone', 'checker', 'diamond_lattice', 'carbon_fiber', 'meander'], why: '纺织/格子' }],
-        [/背景|底|background|bg|大面积/i, { cands: ['parallel', 'facet', 'wave', 'topographic', 'moire_radial', 'dash_field'], why: '背景/大面积' }]
+        [/背景|底|background|bg|大面积/i, { cands: ['facet', 'parallel', 'wave', 'topographic', 'moire_radial', 'dash_field'], why: '背景/大面积' }]
     ];
     function pickCandidate(cands, ctx) {
         var avoid = ctx && ctx.avoid, avoidFam = ctx && ctx.avoidFam, used = ctx && ctx.used;
@@ -732,10 +772,10 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             r.skip = true; r.reason = '疑似整图合成/底图层 → 默认跳过'; return r;
         }
         if (!cands) {
-            if (aspect > 3) { cands = ['flow', 'content_flow', 'chevron', 'bilateral_flow', 'wave', 'parallel']; why = '细长(长宽比 ' + aspect.toFixed(1) + ')'; }
+            if (aspect > 3) { cands = ['flow', 'chevron', 'bilateral_flow', 'wave', 'parallel']; why = '细长(长宽比 ' + aspect.toFixed(1) + ')'; }
             else if (areaFrac < 0.03) { cands = ['short_curve', 'dash_field', 'dot_field', 'scale', 'concentric', 'petal_rosette', 'ripple', 'diamond_tri']; why = '小区域'; }
-            else if (areaFrac > 0.6) { cands = ['parallel', 'wave', 'topographic', 'moire_radial', 'facet', 'dash_field', 'contour', 'checker']; why = '大面积(占画布 ' + Math.round(areaFrac * 100) + '%)'; }
-            else { cands = ['parallel', 'facet', 'diamond_lattice', 'herringbone', 'checker', 'wave', 'zigzag', 'dash_field', 'carbon_fiber', 'meander']; why = '规则区域'; }
+            else if (areaFrac > 0.6) { cands = ['facet', 'wave', 'topographic', 'moire_radial', 'parallel', 'dash_field', 'contour', 'checker']; why = '大面积(占画布 ' + Math.round(areaFrac * 100) + '%)'; }
+            else { cands = ['facet', 'parallel', 'diamond_lattice', 'herringbone', 'checker', 'wave', 'zigzag', 'dash_field', 'carbon_fiber', 'meander']; why = '规则区域'; }
         }
         /* 画面证据(可选): 名字没命中时用内容特征选候选; 命中时只补充方向与理由。 */
         var an = info.analysis;
@@ -744,10 +784,10 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             if (!matched) {
                 if (an.radial > 0.35) { cands = ['fan', 'moire_radial', 'petal_rosette', 'concentric', 'ripple']; why = ev + ' 放射状'; }
                 else if (an.radial < -0.35) { cands = ['concentric', 'ripple', 'scale', 'petal_rosette', 'wave']; why = ev + ' 同心状'; }
-                else if (an.coherence > 0.5 && an.curvature < 0.22) { cands = ['parallel', 'facet', 'dash_field', 'carbon_fiber', 'checker', 'meander']; why = ev + ' 直纹走势'; }
-                else if (an.coherence > 0.35) { cands = ['content_flow', 'flow', 'chevron', 'bilateral_flow', 'wave', 'zigzag']; why = ev + ' 随形走势'; }
+                else if (an.coherence > 0.5 && an.curvature < 0.22) { cands = ['facet', 'parallel', 'dash_field', 'carbon_fiber', 'checker', 'meander']; why = ev + ' 直纹走势'; }
+                else if (an.coherence > 0.35) { cands = ['flow', 'chevron', 'bilateral_flow', 'wave', 'zigzag']; why = ev + ' 随形走势'; }
                 else if (an.busy > 0.18) { cands = ['dot_field', 'short_curve', 'dash_field', 'scale', 'carbon_fiber']; why = ev + ' 细碎纹理'; }
-                else { cands = ['topographic', 'contour', 'wave', 'short_curve', 'dot_field']; why = ev + ' 平缓面'; }
+                else { cands = ['facet', 'wave', 'contour', 'short_curve', 'dot_field']; why = ev + ' 平缓面'; }
             } else {
                 why = why + '（' + ev + '）';
             }
@@ -835,7 +875,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
     }
     var lastReadMode = '', lastSampleMs = null;
 
-    /* ---------------- 画面内容分析 (给建议器/随形流场提供"画面证据") ----------------
+    /* ---------------- 画面内容分析 (给建议器提供"画面证据") ----------------
      * 流程: 图层复制进一个专用分析文档 → 白底压平 → 缩到 ~96px 长边 → 存 24 位 BMP →
      * 在 ExtendScript 里直接解析 BMP 字节(未压缩, 格式简单) → 算结构张量等特征。
      * 全程不碰源文档; 分析文档建一次复用, 每层用完缩回原尺寸。
@@ -1014,7 +1054,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             doc.selection.selectAll(); doc.selection.fill(gray); doc.selection.deselect();
             tick('resetFill');
             app.activeDocument = srcDoc;
-            var dup = layer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+            var dup = copySampleLayer(srcDoc, layer, doc);
             tick('dup');
             app.activeDocument = doc;
             dup.visible = true;
@@ -1058,17 +1098,107 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         return out;
     }
 
-    /* ================= 内容拆分 (实验性, 0.3) =================
+    // Auto-flow analyzes visible artwork only. Never run the layer-splitting
+    // command here: that command changes the structure of the source PSD.
+    function inkName(name) {
+        var s = String(name || '');
+        // ExtendScript can misclassify short Chinese names in alternations.
+        function contains(words) {
+            for (var i=0;i<words.length;i++) if (s.indexOf(words[i])>=0) return true;
+            return false;
+        }
+        if (contains(['无线稿','無線稿','非线稿','非線稿','没线稿','含线稿','含線稿']) ||
+            /no[\s_-]*line/i.test(s)) return false;
+        if (contains(['线稿','線稿'])) return !contains(['上色','合并','合併','色块','色塊','填色']);
+        return contains(['线画','線画','勾线','勾線','描线','描線','轮廓线','墨线','线条','線條']) ||
+            /(^|[\s_.\/()-])(line[\s_-]*art|lines?|ink(?:ing|s)?|outlines?)(?=$|[\d\s_.\/()-])/i.test(s) ||
+            /^(线|線|描边|勾边|墨稿)([ _-]*\d+)?$/.test(s);
+    }
+    function sampleIsInk(img) {
+        // Conservative fallback for unnamed black/grey strokes. Thick fills,
+        // small dots, white shapes and coloured shading must remain artwork.
+        var n = img.w*img.h, opaque = 0, grey = 0, dark = 0, thin = 0, i, x, y;
+        var marks = [], x0 = img.w, y0 = img.h, x1 = 0, y1 = 0;
+        for (i=0;i<n;i++) {
+            if (img.alpha && img.alpha[i]<24) continue;
+            opaque++;
+            var c=img.rgb[i], r=c>>16, g=(c>>8)&255, b=c&255;
+            if (Math.max(r,g,b)-Math.min(r,g,b)>22) continue;
+            grey++;
+            if (r+g+b>510) continue;
+            marks[i]=1; dark++;
+            x=i%img.w; y=Math.floor(i/img.w);
+            x0=Math.min(x0,x); x1=Math.max(x1,x); y0=Math.min(y0,y); y1=Math.max(y1,y);
+        }
+        if (dark<8 || grey<opaque*.97 || dark>n*.34 || Math.max(x1-x0,y1-y0)<12) return false;
+        for (i=0;i<n;i++) if (marks[i]) {
+            x=i%img.w;
+            if (x<1 || x>=img.w-1 || !marks[i-1] || !marks[i+1] || !marks[i-img.w] || !marks[i+img.w]) thin++;
+        }
+        return thin>dark*.72;
+    }
+    function singleArtwork(infos, read) {
+        var index=-1, sample=null, lines=[], i;
+        for (i=0;i<infos.length;i++) {
+            var a=infos[i], b=a.bounds, kind=String(a.kind||'').toUpperCase();
+            if (!a.visible || a.type==='LayerSet' || isNoRefraction(a.path) ||
+                (b && (toNum(b[2])<=toNum(b[0]) || toNum(b[3])<=toNum(b[1])))) continue;
+            if (a.inkParent || inkName(a.name)) { lines.push(i); continue; }
+            if (kind && !/(^|\.)(NORMAL|SMARTOBJECT|SOLIDFILL|GRADIENTFILL|PATTERNFILL|VIDEO|LAYER3D)$/.test(kind)) continue;
+            if (/文字|标题|签名|水印/i.test(a.name) || /(^|[\s_-])(logo|title|text)(?=$|[\s_\d-])/i.test(a.name)) continue;
+            var img=read(i);
+            if (!img || !img.ok) return {index:-1, error:img && img.err, lines:lines};
+            if (sampleIsInk(img)) { lines.push(i); continue; }
+            if (index>=0) return {index:-1, lines:lines};
+            index=i; sample=img;
+        }
+        return {index:index, sample:sample, lines:lines};
+    }
+    function detectSingleArtwork(src, infos) {
+        var reuse={}, old=app.displayDialogs, previous=app.activeDocument;
+        try {
+            app.displayDialogs=DialogModes.NO;
+            var samples={};
+            var found=singleArtwork(infos,function (i) {
+                var img=sampleFlowRGB(src,infos[i].layer,reuse);
+                if (img.ok) samples[infos[i].id]=img;
+                return img;
+            });
+            found.samples=samples;
+            return found;
+        } catch (e) {
+            return {index:-1, error:String(e), lines:[]};
+        } finally {
+            if (reuse.doc) try { reuse.doc.close(SaveOptions.DONOTSAVECHANGES); } catch (ignore) {}
+            try { app.activeDocument=previous; } catch (ignoreDoc) {}
+            app.displayDialogs=old;
+        }
+    }
+
+
+    /* ================= 手动拆层 (0.3) =================
      * 把大图层按画面内容拆成若干命名子层: 白底渲染到小图 → 颜色聚类 → 同色连通域 →
      * 区域特征(颜色/位置/细线/纹理) → 规则归类 → 掩码放大回全分辨率 → 在原图层下建子层。
      * 纯启发式(不是 AI 语义分割), 结果需要人工复核; 调用方应先另存源文件副本。 */
-    function renderLayerSmallRGB(srcDoc, layer, reuse, longSide) {
+    function sampleFlowRGB(src,layer,reuse) {
+        // Write an explicit transparency channel. Without it Photoshop writes
+        // zero in the fourth byte. Older hosts can use the two-pass sampler.
+        var result=renderLayerSmallRGB(src,layer,reuse,144,true);
+        if (result.ok) return result;
+        if (reuse && reuse.doc) {
+            try { reuse.doc.close(SaveOptions.DONOTSAVECHANGES); } catch (ignore) {}
+            reuse.doc=null;
+        }
+        return renderLayerSmallRGB(src,layer,reuse,144);
+    }
+    function renderLayerSmallRGB(srcDoc, layer, reuse, longSide, packedAlpha) {
         var prevDoc = app.activeDocument, oldUnits = app.preferences.rulerUnits;
         var out = { ok: false }, bmp = null, ownDoc = !reuse, doc = null;
         try {
             app.preferences.rulerUnits = Units.PIXELS;
             var W = srcDoc.width.as('px'), H = srcDoc.height.as('px');
             doc = (reuse && reuse.doc) ? reuse.doc : null;
+            var freshDoc = !doc;
             if (!doc) {
                 doc = app.documents.add(srcDoc.width, srcDoc.height, srcDoc.resolution, 'ZG_split_sample', NewDocumentMode.RGB, DocumentFill.TRANSPARENT);
                 if (reuse) reuse.doc = doc;
@@ -1078,14 +1208,15 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     doc.resizeImage(W, H, doc.resolution, ResampleMethod.BILINEAR);
             }
             app.activeDocument = doc;
-            var base = resetTempDoc(doc);
+            var base = packedAlpha && freshDoc ? doc.layers[0] : resetTempDoc(doc);
             if (!base) throw new Error('拆分分析文档复位失败');
             /* 不加白底: 透明底渲染能保留 Screen/Lighten 等混合模式的真实观感
              * (白底会把这类内容洗成白色); 存 24 位 BMP 时透明区自然压成白。 */
             app.activeDocument = srcDoc;
-            var dup = layer.duplicate(doc, ElementPlacement.PLACEATBEGINNING);
+            var dup = copySampleLayer(srcDoc, layer, doc);
             app.activeDocument = doc;
             dup.visible = true;
+            if (packedAlpha) try { dup.grouped = false; } catch (ignoreGroup) {}
             /* "合并可见图层"在可见层不足 2 个/活动层异常时不可用(会弹错误框), 先数可见层再合并 */
             var visN = 0;
             for (var vi = 0; vi < doc.layers.length; vi++) if (doc.layers[vi].visible) visN++;
@@ -1100,28 +1231,43 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             opts.alphaChannels = false;
             try { opts.depth = BMPDepthType.TWENTYFOUR; } catch (eD) {}
             opts.rleCompression = false; opts.flipRowOrder = false;
-            doc.saveAs(bmp, opts, true);
-            var img = readBMP(bmp);
-            if (!img) throw new Error('无法读取拆分分析图');
-            // Render the actual layer transparency as a separate white-on-black BMP.
-            // Colour alone cannot distinguish white clouds/clothing from transparent pixels.
-            loadTransparency(doc, doc.activeLayer);
-            try { var alphaBounds = doc.selection.bounds; } catch (eNoPixels) { throw new Error('图层没有可见内容'); }
-            var coverage = doc.artLayers.add();
-            var white = new SolidColor(); white.rgb.hexValue = 'FFFFFF';
-            doc.selection.fill(white);
-            doc.selection.deselect();
-            for (var av = 0; av < doc.layers.length; av++) doc.layers[av].visible = (doc.layers[av].id === coverage.id);
-            var blackLayer = doc.artLayers.add();
-            blackLayer.move(coverage, ElementPlacement.PLACEAFTER);
-            var black = new SolidColor(); black.rgb.hexValue = '000000';
-            doc.selection.selectAll(); doc.selection.fill(black); doc.selection.deselect();
-            doc.activeLayer = coverage;
-            doc.mergeVisibleLayers();
-            doc.saveAs(bmp, opts, true);
-            var alphaImg = readBMP(bmp);
-            if (!alphaImg || alphaImg.w !== img.w || alphaImg.h !== img.h) throw new Error('透明度取样失败');
-            img.alpha = alphaImg.lum;
+            var img;
+            if (packedAlpha) {
+                loadTransparency(doc, doc.activeLayer);
+                var ch = doc.channels.add();
+                doc.selection.store(ch);
+                doc.selection.deselect();
+                opts.alphaChannels = true;
+                opts.depth = BMPDepthType.THIRTYTWO;
+                doc.saveAs(bmp, opts, true);
+                img = readBMP(bmp);
+                ch.remove();
+                if (!img || !img.alpha) throw new Error('未读到透明度通道');
+                var hasAlpha=false;
+                for (var ai0=0;ai0<img.alpha.length;ai0++) if (img.alpha[ai0]>0) { hasAlpha=true; break; }
+                if (!hasAlpha) throw new Error('透明度通道为空');
+            } else {
+                doc.saveAs(bmp, opts, true);
+                img = readBMP(bmp);
+                if (!img) throw new Error('无法读取拆分分析图');
+                loadTransparency(doc, doc.activeLayer);
+                try { var alphaBounds = doc.selection.bounds; } catch (eNoPixels) { throw new Error('图层没有可见内容'); }
+                var coverage = doc.artLayers.add();
+                var white = new SolidColor(); white.rgb.hexValue = 'FFFFFF';
+                doc.selection.fill(white);
+                doc.selection.deselect();
+                for (var av = 0; av < doc.layers.length; av++) doc.layers[av].visible = (doc.layers[av].id === coverage.id);
+                var blackLayer = doc.artLayers.add();
+                blackLayer.move(coverage, ElementPlacement.PLACEAFTER);
+                var black = new SolidColor(); black.rgb.hexValue = '000000';
+                doc.selection.selectAll(); doc.selection.fill(black); doc.selection.deselect();
+                doc.activeLayer = coverage;
+                doc.mergeVisibleLayers();
+                doc.saveAs(bmp, opts, true);
+                var alphaImg = readBMP(bmp);
+                if (!alphaImg || alphaImg.w !== img.w || alphaImg.h !== img.h) throw new Error('透明度取样失败');
+                img.alpha = alphaImg.lum;
+            }
             // BMP colour was composited against white; undo the matte for edge classification.
             for (var ai = 0; ai < img.rgb.length; ai++) {
                 var a = img.alpha[ai] / 255, col = img.rgb[ai];
@@ -1133,7 +1279,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 }
             }
             try { bmp.remove(); } catch (eR) {}
-            doc.resizeImage(W, H, doc.resolution, ResampleMethod.BILINEAR);
+            if (!packedAlpha) doc.resizeImage(W, H, doc.resolution, ResampleMethod.BILINEAR);
             if (img) {
                 img.scale = W / aw;
                 img.srcW = W; img.srcH = H;
@@ -1149,6 +1295,90 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         }
         return out;
     }
+    // Form a colour structure tensor on a small canvas-aligned grid. Keep
+    // RGB gradients separate: an isoluminant hue boundary has a tangent too.
+    function colorFlowField(img, threshold, alphaPct) {
+        var w=img.w, h=img.h, W=img.srcW || w, H=img.srcH || h;
+        var step=Math.max(1,Math.max(w,h)/40);
+        var nx=Math.max(1,Math.round(w/step)), ny=Math.max(1,Math.round(h/step)), n=nx*ny;
+        var R=[], G=[], B=[], A=[], x,y,i,j,k;
+        var alphaMin=Math.round(2.55*num(alphaPct,25));
+        for (j=0;j<n;j++) R[j]=G[j]=B[j]=A[j]=0;
+        for (y=0;y<h;y++) for (x=0;x<w;x++) {
+            i=y*w+x;
+            var a=img.alpha?img.alpha[i]:255;
+            if (a<alphaMin) continue;
+            j=Math.floor((y+.5)*ny/h)*nx+Math.floor((x+.5)*nx/w);
+            var rgb=img.rgb[i];
+            R[j]+=(rgb>>16)*a; G[j]+=((rgb>>8)&255)*a; B[j]+=(rgb&255)*a; A[j]+=a;
+        }
+        var count=0, mr=0, mg=0, mb=0;
+        for (j=0;j<n;j++) if (A[j]) {
+            R[j]/=A[j]; G[j]/=A[j]; B[j]/=A[j];
+            mr+=R[j]; mg+=G[j]; mb+=B[j]; count++;
+        }
+        if (!count) return null;
+        mr/=count; mg/=count; mb/=count;
+        var F={nx:nx,ny:ny,x0:0,y0:0,x1:W,y1:H,cos2:[],sin2:[],tone:[],edges:0,threshold:threshold};
+        function diff(i,j) {
+            var r=R[i]-R[j],g=G[i]-G[j],b=B[i]-B[j];
+            return Math.sqrt((r*r+g*g+b*b)/3);
+        }
+        // A local baseline captures hard edges. A wider baseline lets a
+        // gradual ramp guide the curves without amplifying isolated noise.
+        for (y=0;y<ny;y++) for (x=0;x<nx;x++) {
+            i=y*nx+x;
+            var u=0,v=0,total=0,tone=0;
+            if (A[i]) {
+                var dr=R[i]-mr, dg=G[i]-mg, db=B[i]-mb;
+                var delta=Math.sqrt((dr*dr+dg*dg+db*db)/3);
+                tone=clamp((.75*dr+.35*dg-.6*db)/92,-1,1)*smooth(delta/threshold);
+                for (k=1;k<=3;k+=2) {
+                    var l=i-Math.min(x,k), r=i+Math.min(nx-1-x,k);
+                    var t=i-Math.min(y,k)*nx, b=i+Math.min(ny-1-y,k)*nx;
+                    if (!A[l]) l=i; if (!A[r]) r=i;
+                    if (!A[t]) t=i; if (!A[b]) b=i;
+                    var dx=R[r]-R[l], ex=G[r]-G[l], fx=B[r]-B[l];
+                    var dy=R[b]-R[t], ey=G[b]-G[t], fy=B[b]-B[t];
+                    var xx=dx*dx+ex*ex+fx*fx, yy=dy*dy+ey*ey+fy*fy, xy=dx*dy+ex*ey+fx*fy;
+                    var mag=Math.sqrt((xx+yy)/3);
+                    if (mag<=threshold) continue;
+                    var gain=(k===1?1:.55)*smooth((mag-threshold)/Math.max(12,threshold));
+                    u+=gain*(yy-xx)/(xx+yy); v-=gain*2*xy/(xx+yy); total+=gain;
+                }
+                if (total>.02) F.edges++;
+            }
+            F.cos2[i]=u/Math.max(1,total); F.sin2[i]=v/Math.max(1,total); F.tone[i]=tone;
+        }
+        if (!F.edges) return null;
+        // Propagate tangents into flat interiors preferentially through
+        // similar colours. A transparent hole never contributes a gradient.
+        for (var pass=0;pass<3;pass++) {
+            var C=[], S=[], T=[];
+            for (y=0;y<ny;y++) for (x=0;x<nx;x++) {
+                i=y*nx+x;
+                var weight=2;
+                u=2*F.cos2[i]; v=2*F.sin2[i]; tone=2*F.tone[i];
+                if (A[i]) for (k=0;k<4;k++) {
+                    if ((k===0 && !x)||(k===1 && x===nx-1)||(k===2 && !y)||(k===3 && y===ny-1)) continue;
+                    // Explicit branches keep both axes in ExtendScript, which
+                    // associates nested conditional expressions differently.
+                    if (k===0) j=i-1;
+                    else if (k===1) j=i+1;
+                    else if (k===2) j=i-nx;
+                    else j=i+nx;
+                    if (!A[j]) continue;
+                    var ratio=diff(i,j)/threshold, q=.12+.88/(1+ratio*ratio);
+                    u+=q*F.cos2[j]; v+=q*F.sin2[j]; tone+=q*F.tone[j]; weight+=q;
+                }
+                C[i]=u/weight; S[i]=v/weight; T[i]=tone/weight;
+            }
+            F.cos2=C; F.sin2=S; F.tone=T;
+        }
+        return F;
+    }
+
+
     /* 小图上跑 k-means(样本子集), 返回扁平中心 {cr,cg,cb,k}(避免 centers[c][0] 的慢访问) */
     function kmeansSmall(rgb, n, k, iters, seed, alpha) {
         var visible = 0, i;
@@ -1718,7 +1948,42 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         tryResetVerified(t);
         return t;
     }
-    function getRegionSubs(doc, layer, tol, fast, reuse) {
+    function layerInfoText(layer) {
+        var out = '';
+        try { out = String(layer.name) + ' | ' + layer.typename; } catch (e0) { out = '?'; }
+        try { if (layer.typename === 'ArtLayer') out += '/' + layer.kind; } catch (e1) {}
+        try { out += ' visible=' + layer.visible; } catch (e2) {}
+        try {
+            var b = layer.bounds;
+            out += ' bounds=' + toNum(b[0]) + ',' + toNum(b[1]) + '..' + toNum(b[2]) + ',' + toNum(b[3]);
+        } catch (e3) { out += ' bounds=?'; }
+        return out;
+    }
+    // 在透明通道副本上调阈值，避免 PS 默认 50% 等值线吞掉整片半透明区域。
+    function loadRegionAlpha(doc, raster, pct) {
+        loadTransparency(doc, raster);
+        if (!(pct > 0) || pct === 50) return;
+        var alpha = null, rgb = [doc.channels[0],doc.channels[1],doc.channels[2]];
+        try {
+            alpha = doc.channels.add();
+            alpha.name = 'ZG_sample_alpha';
+            doc.selection.store(alpha);
+            doc.selection.deselect();
+            doc.activeChannels = [alpha];
+            var desc = new ActionDescriptor();
+            desc.putInteger(c('Lvl '), clamp(Math.round(pct * 2.55), 1, 255));
+            executeAction(c('Thrs'), desc, DialogModes.NO);
+            doc.activeChannels = rgb;
+            doc.selection.load(alpha);
+        } catch (e) {
+            doc.activeChannels = rgb;
+            plog('透明阈值处理不可用，改用原透明度: ' + (e.message || String(e)));
+            loadTransparency(doc, raster);
+        } finally {
+            if (alpha) try { alpha.remove(); } catch (eRemove) {}
+        }
+    }
+    function getRegionSubs(doc, layer, tol, fast, reuse, alphaPct) {
         var previousDoc = app.activeDocument, oldUnits = app.preferences.rulerUnits;
         var temp = null, stage = '建立临时取样文档';
         var tStart = new Date().getTime(), tMark = tStart, tDup = tStart, tMerge = tStart, tLoad = tStart, tMwp = tStart;
@@ -1767,23 +2032,29 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     plog('取样: 大层@' + doc.resolution + 'ppi, 转路径前高斯模糊 ' + blurR + 'px 平滑轮廓');
                 }
             } catch (eLB) {}
-            var copied = layer.duplicate(temp, ElementPlacement.PLACEATBEGINNING);
+            var copied = copySampleLayer(doc, layer, temp);
             app.activeDocument = temp;
             copied.visible = true;
             tDup = new Date().getTime();
             var raster = null;
             if (clipped) {
                 stage = '读取剪贴层自身透明度';
+                // 在副本中解除剪贴并渲染自身蒙版，再与单独渲染的基底求交。
+                try { copied.grouped = false; } catch (eUngroup) {}
+                try { temp.mergeVisibleLayers(); copied = temp.activeLayer; } catch (eClipMerge) {}
                 if (blurR) { try { copied.applyGaussianBlur(blurR); } catch (eB1) {} }
-                loadTransparency(temp, copied);
-                try { temp.selection.bounds; } catch (eEmptyClip) { return []; }
+                loadRegionAlpha(temp, copied, alphaPct);
+                try { temp.selection.bounds; } catch (eEmptyClip) {
+                    plog('EMPTY 剪贴层自身透明区为空: ' + layerInfoText(layer));
+                    return [];
+                }
                 var regionCh = temp.channels.add();
                 regionCh.name = 'ZG_clip_region';
                 temp.selection.store(regionCh);
                 stage = '渲染剪贴基底';
                 try { resetTempDoc(temp); } catch (eRT) {}
                 app.activeDocument = doc;
-                var baseCopy = clipBase.duplicate(temp, ElementPlacement.PLACEATBEGINNING);
+                var baseCopy = copySampleLayer(doc, clipBase, temp);
                 app.activeDocument = temp;
                 baseCopy.visible = true;
                 try { temp.mergeVisibleLayers(); raster = temp.activeLayer; }
@@ -1793,10 +2064,14 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 }
                 tMerge = new Date().getTime();
                 var rb2 = raster.bounds;
-                if (toNum(rb2[2]) <= toNum(rb2[0]) || toNum(rb2[3]) <= toNum(rb2[1])) { try { regionCh.remove(); } catch (eC0) {} return []; }
+                if (toNum(rb2[2]) <= toNum(rb2[0]) || toNum(rb2[3]) <= toNum(rb2[1])) {
+                    plog('EMPTY 剪贴基底没有可见像素: 基底 ' + layerInfoText(raster) + ' ← ' + layerInfoText(layer));
+                    try { regionCh.remove(); } catch (eC0) {}
+                    return [];
+                }
                 stage = '载入剪贴基底透明度';
                 if (blurR) { try { raster.applyGaussianBlur(blurR); } catch (eB2) {} }
-                loadTransparency(temp, raster);
+                loadRegionAlpha(temp, raster, alphaPct);
                 temp.selection.load(regionCh, SelectionType.INTERSECT);
                 try { regionCh.remove(); } catch (eC1) {}
             } else {
@@ -1811,14 +2086,23 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 }
                 tMerge = new Date().getTime();
                 var rb = raster.bounds;
-                if (toNum(rb[2]) <= toNum(rb[0]) || toNum(rb[3]) <= toNum(rb[1])) return [];
+                if (toNum(rb[2]) <= toNum(rb[0]) || toNum(rb[3]) <= toNum(rb[1])) {
+                    plog('EMPTY 复制层没有可见像素: ' + layerInfoText(layer) + ' | 复制后 ' + layerInfoText(copied));
+                    return [];
+                }
                 stage = '载入渲染透明度';
                 if (blurR) { try { raster.applyGaussianBlur(blurR); } catch (eB3) {} }
-                loadTransparency(temp, raster);
+                loadRegionAlpha(temp, raster, alphaPct);
             }
             var bd;
-            try { bd = temp.selection.bounds; } catch (emptySelection) { return []; }
-            if (toNum(bd[2]) <= toNum(bd[0]) || toNum(bd[3]) <= toNum(bd[1])) return [];
+            try { bd = temp.selection.bounds; } catch (emptySelection) {
+                plog('EMPTY 图层透明选区为空: ' + layerInfoText(layer) + ' | 复制后 ' + layerInfoText(copied));
+                return [];
+            }
+            if (toNum(bd[2]) <= toNum(bd[0]) || toNum(bd[3]) <= toNum(bd[1])) {
+                plog('EMPTY 图层透明选区退化: ' + layerInfoText(layer) + ' | 复制后 ' + layerInfoText(copied));
+                return [];
+            }
             tLoad = new Date().getTime();
             stage = '把选区转换为工作路径';
             plog('取样: 选区→工作路径(tol=' + tol + ') 开始...');
@@ -1839,7 +2123,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             if (fastSubs) for (var ci = 0; ci < fastSubs.length; ci++) amTotal += fastSubs[ci].entireSubPath.length;
             var strictPending = (pathReadInfo === '未测' || pathReadInfo === 'ActionManager(快, 结构校验)');
             if (strictPending && fastSubs && amTotal <= 150) {
-                var domSubs = subInfosFromPath(wp, temp);
+                var domSubs = readRegionDOM(wp, temp);
                 pathReadInfo = subsMatch(fastSubs, domSubs, 0.01) ? 'ActionManager(快, 已与DOM比对)' : 'DOM(慢, O(n^2))';
                 lastReadMode = 'DOM(标定)';
                 return domSubs;
@@ -1856,7 +2140,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 lastReadMode = 'DOM(回退)';
             }
             if (pathReadInfo === '未测') pathReadInfo = 'DOM(慢, O(n^2))';
-            return subInfosFromPath(wp, temp);
+            return readRegionDOM(wp, temp);
         } catch (e) {
             throw new Error('无法从图层取得有效轮廓 [' + stage + ']: ' + (e.message || String(e)));
         } finally {
@@ -1879,6 +2163,20 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         else return cfg.gapMidPx;
         u = clamp(u, 0, 1);
         return cfg.gapSparsePx + (cfg.gapDensePx - cfg.gapSparsePx) * smooth(u);
+    }
+    // 光带的尺度按成品毫米换算。只改变排线位置和方向，保留用户指定的线宽。
+    function lightPeriod(cfg) {
+        return Math.max(12 * (cfg.linePx + cfg.gapMidPx), Math.abs(cfg.wavePx || 0));
+    }
+    function lightGap(cfg, gap, signal) {
+        if (!cfg.light) return gap;
+        var u = cfg.light * clamp(signal * 1.4, -1, 1);
+        return gap + Math.abs(u) * ((u < 0 ? cfg.gapDensePx : cfg.gapSparsePx) - gap);
+    }
+    // 错开各行光带的相位，单元保持在原网格内。
+    function cellLight(cfg, x, y) {
+        var a = cfg.dirRad + 0.55, co = Math.cos(a), si = Math.sin(a), k = 2*Math.PI/lightPeriod(cfg);
+        return Math.cos(k*(x*co+y*si) + 1.25*Math.sin(k*(y*co-x*si)));
     }
     function ribbon2(sx, sy, ex, ey, half) {
         var dx = ex - sx, dy = ey - sy, len = Math.sqrt(dx * dx + dy * dy);
@@ -1922,19 +2220,134 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var margin = (typeof cfg.marginPx === 'number') ? cfg.marginPx : (cfg.linePx + cfg.gapSparsePx + (cfg.ampPx || 0));
         return { dx: dx, dy: dy, nx: nx, ny: ny, cx: cx, cy: cy, tmin: tmin - margin, tmax: tmax + margin, smin: smin - margin, smax: smax + margin };
     }
-    function genFacet(b, cfg) {
+    function genParallel(b, cfg) {
         var p = projections(b, cfg), polys = [], ss = p.smin, guard = 0;
         while (ss <= p.smax && guard < 300000) {
             var px = p.cx + ss * p.nx, py = p.cy + ss * p.ny;
             var gap = gapFor(b, cfg, px, py);
+            if (cfg.light) {
+                var phase = 2*Math.PI*ss/lightPeriod(cfg) + (cfg.bandPhase || 0);
+                gap = lightGap(cfg, gap, Math.sin(phase*2 + 0.65*Math.sin(phase)));
+            }
             var poly = ribbon2(px + p.tmin * p.dx, py + p.tmin * p.dy, px + p.tmax * p.dx, py + p.tmax * p.dy, cfg.linePx / 2);
             if (poly) polys.push(poly);
-            ss += cfg.linePx + gap;
+            ss += (cfg.linePx + gap)*(cfg.weavePitch || 1);
             guard++;
         }
         return polys;
     }
+    // 凸多边形与半平面 n·x >= d 相交。用于把每条等宽色带准确裁进切面。
+    function clipPlane(poly, nx, ny, d) {
+        var out = [], n = poly.length;
+        if (!n) return out;
+        var a = poly[n-1], da = a[0]*nx + a[1]*ny - d;
+        for (var i = 0; i < n; i++) {
+            var b = poly[i], db = b[0]*nx + b[1]*ny - d;
+            if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+                var t = da / (da - db);
+                out.push([a[0]+t*(b[0]-a[0]), a[1]+t*(b[1]-a[1])]);
+            }
+            if (db >= 0) out.push(b);
+            a = b; da = db;
+        }
+        return out;
+    }
+    function genFacet(b, cfg) {
+        var p = projections(b, cfg), polys = [], points = 0;
+        var pitch = cfg.linePx + cfg.gapMidPx, half = cfg.linePx / 2;
+        // 波长控制切面尺度。窄小物件仍有转折，大画幅限制切面的总数量。
+        var w = b.x1-b.x0, h = b.y1-b.y0;
+        var size = Math.max(pitch*12, Math.sqrt(w*h/210), Math.min(cfg.wavePx || pitch*40, Math.max(w,h)*0.82));
+        var height = size * 0.84, inset = cfg.gapDensePx / 2;
+        function xy(t, u) { return [p.cx+t*p.dx+u*p.nx, p.cy+t*p.dy+u*p.ny]; }
+        function face(a, b2, c2, angle, shade) {
+            var tri = [a,b2,c2], facePoly = tri, k;
+            // 缝两侧各让半个密隙，避免相邻方向叠成黑边。
+            for (k=0; k<3; k++) {
+                var v=tri[k], z=tri[(k+1)%3], l=ptDist(v,z);
+                var ex=(v[1]-z[1])/l, ey=(z[0]-v[0])/l;
+                facePoly=clipPlane(facePoly,ex,ey,v[0]*ex+v[1]*ey+inset);
+            }
+            var bb = polysBBox([facePoly]);
+            if (!bb || bb[2]<b.x0 || bb[0]>b.x1 || bb[3]<b.y0 || bb[1]>b.y1 ||
+                gridRectOutside(cfg.regionGrid,bb[0],bb[1],bb[2],bb[3])) return;
+            var rad=cfg.dirRad+angle*Math.PI/180, nx=-Math.sin(rad), ny=Math.cos(rad);
+            var lo=1e18, hi=-1e18;
+            for (k=0;k<facePoly.length;k++) {
+                var dot=facePoly[k][0]*nx+facePoly[k][1]*ny;
+                lo=Math.min(lo,dot); hi=Math.max(hi,dot);
+            }
+            var mid=gapFor(b,cfg,(bb[0]+bb[2])/2,(bb[1]+bb[3])/2);
+            var gap=mid+(cfg.light || 1)*Math.abs(shade)*((shade<0?cfg.gapDensePx:cfg.gapSparsePx)-mid);
+            var step=cfg.linePx+gap, n=Math.max(1,Math.ceil((hi-lo)/step));
+            for (k=0;k<n;k++) {
+                var d=(hi+lo)/2+(k-(n-1)/2)*step;
+                var strip=clipPlane(clipPlane(facePoly,nx,ny,d-half),-nx,-ny,-d-half);
+                if (strip.length<3 || Math.abs(signedArea(strip))<cfg.linePx*half) continue;
+                points+=strip.length;
+                if (points>250000 || polys.length>=60000) throw new Error('折面纹超过安全预算，请加大波长或拆分区域');
+                polys.push(strip);
+            }
+        }
+        var angles = [16, 74, -27, -68], shades = [-1, 0.95, -0.35, 0.35];
+        for (var j=Math.floor(p.smin/height+0.5); j<=Math.floor(p.smax/height+0.5); j++) {
+            var u=(j-0.5)*height;
+            for (var i=Math.floor(p.tmin/size+0.5); i<=Math.floor(p.tmax/size+0.5); i++) {
+                var t=(i-0.5)*size;
+                var vs=[xy(t,u),xy(t+size,u),xy(t+size,u+height),xy(t,u+height)];
+                var odd=(i+j)&1;
+                var center=xy(t+size*(odd?0.62:0.38),u+height*((i&1)?0.6:0.4));
+                for (var f=0; f<4; f++) face(vs[f],vs[(f+1)%4],center,angles[f]+(odd?23:0),shades[f]);
+            }
+        }
+        return polys;
+    }
+    // 单向波纹按整行同步起伏。流线用慢速相位漂移，双向流线沿脊线镜像展开。
+    // 每条带的相邻行共享采样位置；用斜率和行间位移上界预留法向间距。
+    function genLightCurves(b, cfg, mode) {
+        var p = projections(b,cfg), polys = [], strength = cfg.light;
+        var wave = Math.max(8*(cfg.linePx+cfg.gapMidPx),Math.abs(cfg.wavePx || 0));
+        var k = 2*Math.PI/wave, amp = Math.min(Math.abs(cfg.ampPx || 0), wave*0.14);
+        var pitch = cfg.linePx+cfg.gapMidPx, minPitch=cfg.linePx+cfg.gapDensePx;
+        var mirrored=mode==='bilateral', zig=mode==='zigzag', flow=mode==='flow';
+        var centerSpan = mirrored ? 1 : 0, slopes=zig?4*amp/wave:amp*k;
+        var stepX = zig ? wave/2 : wave/14;
+        var start = Math.floor(p.tmin/stepX), end = Math.ceil(p.tmax/stepX);
+        var phaseRate = flow ? strength*0.32*k : 0;
+        var margin = minPitch*Math.sqrt(1+slopes*slopes)/(1-amp*phaseRate);
+        var samples=end-start+1, budget=Math.max(1,Math.ceil((p.smax-p.smin)/pitch));
+        if (!zig && samples*budget*2>210000) {
+            samples=Math.min(samples,Math.max(12,Math.floor(105000/budget)));
+            stepX=(p.tmax-p.tmin)/(samples-1);
+        }
+        if (samples>490) throw new Error('波形采样超过单条路径预算，请加大波长或拆分区域');
+        for (var side=0;side<=centerSpan;side++) {
+            var sign=side===0?1:-1;
+            var ss=mirrored ? pitch/2 : p.smin;
+            for (; ss<=p.smax; ) {
+                var sn=sign*ss, px=p.cx+sn*p.nx, py=p.cy+sn*p.ny;
+                var signal=Math.cos(1.6*k*ss+(zig?Math.PI/2:0));
+                var gap=lightGap(cfg,gapFor(b,cfg,px,py),signal);
+                var pts=[], phase=flow?phaseRate*ss:0;
+                for(var i=0;i<samples;i++) {
+                    var t=zig?(start+i)*stepX:p.tmin+(p.tmax-p.tmin)*i/(samples-1);
+                    var f=zig?amp*tri(t/wave):amp*Math.sin(k*t+phase);
+                    if (mirrored) {
+                        // 两侧共用同一条中心线，外侧逐渐反相。
+                        var fade=1-Math.exp(-ss/(wave*0.36));
+                        f*=1-strength*fade*(side?2:0.35);
+                    }
+                    pts.push([px+t*p.dx+f*p.nx, py+t*p.dy+f*p.ny]);
+                }
+                polys.push(offsetPolyline(pts, cfg.linePx/2*(zig?Math.sqrt(1+slopes*slopes):1)));
+                var shrink=mirrored ? strength*(side?2:0.35)*amp/(wave*0.36)*Math.exp(-ss/(wave*0.36)):0;
+                ss+=Math.max(margin,(cfg.linePx+gap)*Math.sqrt(1+slopes*slopes))/Math.max(0.2,1-shrink);
+            }
+        }
+        return polys;
+    }
     function genFlow(b, cfg) {
+        if (cfg.light) return genLightCurves(b,cfg,'flow');
         var p = projections(b, cfg), polys = [], ss = p.smin;
         var amp = cfg.ampPx || 0, wave = cfg.wavePx || 1, samples = 24;
         while (ss <= p.smax) {
@@ -1950,89 +2363,121 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         }
         return polys;
     }
-    /* 随形流场: 沿画面分析得到的 8x8 角度场积分出流线, 方向随内容无缝变化;
-     * 累计转角超阈值时收尾另起一段(留一个疏隙), 得到"分段走势"而不是长线乱拐。
-     * cfg.flowField = { nx, ny, x0, y0, x1, y1, cos2[], sin2[], w[] } (画布像素);
-     * 没有场时退回普通 genFlow。 */
-    function genContentFlow(b, cfg) {
-        var F = cfg.flowField;
-        if (!F || !F.nx || !F.ny || !F.cos2) return genFlow(b, cfg);
-        var pitch = cfg.linePx + cfg.gapMidPx;
-        /* 密度与 flow 对齐: 占位格 = 目标中心距(线宽+中隙, 与 flow 默认间距一致), 种子按 0.6 格布点,
-         * 这样相邻流线的中心距能贴近 pitch, 而不是被更大的格子量化成稀疏结果。 */
-        var cell = Math.max(pitch, cfg.linePx * 1.5);
-        var seedStep = cell * 0.5;
-        function dirAt(x, y) {
-            var u = (x - F.x0) / (F.x1 - F.x0) * (F.nx - 1);
-            var v = (y - F.y0) / (F.y1 - F.y0) * (F.ny - 1);
-            if (u < 0) u = 0; if (u > F.nx - 1) u = F.nx - 1;
-            if (v < 0) v = 0; if (v > F.ny - 1) v = F.ny - 1;
-            var x0 = Math.floor(u), y0 = Math.floor(v);
-            var x1 = Math.min(F.nx - 1, x0 + 1), y1 = Math.min(F.ny - 1, y0 + 1);
-            var fx = u - x0, fy = v - y0;
-            var i00 = y0 * F.nx + x0, i10 = y0 * F.nx + x1, i01 = y1 * F.nx + x0, i11 = y1 * F.nx + x1;
-            var c = F.cos2[i00] * (1 - fx) * (1 - fy) + F.cos2[i10] * fx * (1 - fy) + F.cos2[i01] * (1 - fx) * fy + F.cos2[i11] * fx * fy;
-            var s = F.sin2[i00] * (1 - fx) * (1 - fy) + F.sin2[i10] * fx * (1 - fy) + F.sin2[i01] * (1 - fx) * fy + F.sin2[i11] * fx * fy;
-            if (Math.abs(c) + Math.abs(s) < 1e-9) return cfg.dirRad;
-            return 0.5 * Math.atan2(s, c);
-        }
-        var gx0 = Math.floor(b.x0 / cell) - 1, gy0 = Math.floor(b.y0 / cell) - 1;
-        var gx1 = Math.ceil(b.x1 / cell) + 1, gy1 = Math.ceil(b.y1 / cell) + 1;
-        var gw = gx1 - gx0 + 1;
-        var occ = new Array(gw * (gy1 - gy0 + 1));
-        for (var oi = 0; oi < occ.length; oi++) occ[oi] = 0;
-        function mark(x, y) {
-            var cx = Math.floor(x / cell) - gx0, cy = Math.floor(y / cell) - gy0;
-            if (cx >= 0 && cy >= 0 && cx < gw && cy < gy1 - gy0 + 1) occ[cy * gw + cx] = 1;
-        }
-        function isOcc(x, y) {
-            var cx = Math.floor(x / cell) - gx0, cy = Math.floor(y / cell) - gy0;
-            if (cx < 0 || cy < 0 || cx >= gw || cy >= gy1 - gy0 + 1) return false;
-            return occ[cy * gw + cx] === 1;
-        }
-        /* 只在"左右一格内都没有线"的空区起笔(沿流向方向不限制):
-         * 避免贴着已有流线起笔、一迈步就被截成小点; 又不至于像 3x3 检查那样把密度压太低。 */
-        function openArea(x, y) {
-            var a = dirAt(x, y);
-            var px2 = -Math.sin(a) * cell * 0.4, py2 = Math.cos(a) * cell * 0.4;
-            return !isOcc(x + px2, y + py2) && !isOcc(x - px2, y - py2);
-        }
-        var polys = [], guard = 0;
-        var traceStep = Math.max(cfg.linePx * 0.8, cell * 0.3);
-        /* 从种子点向两个方向各追一条, 拼成整条流线; 累计转角超约 90° 或撞到已占位就收尾
-         * (收尾处自然留缝, 网格上后续种子会从缝里再起一段 —— 这就是"无缝分段走势")。 */
-        function traceOne(sx, sy, sgn) {
-            var pts = [], x = sx, y = sy, prevA = dirAt(sx, sy), cum = 0;
-            for (var step = 0; step < 600; step++) {
-                var a = dirAt(x, y);
-                var dA = a - prevA;
-                while (dA > Math.PI / 2) dA -= Math.PI;
-                while (dA < -Math.PI / 2) dA += Math.PI;
-                if (Math.abs(dA) > 0.9) break;                     // 方向突变: 视为边界
-                var nx2 = x + sgn * Math.cos(a) * traceStep, ny2 = y + sgn * Math.sin(a) * traceStep;
-                if (nx2 < b.x0 - pitch || nx2 > b.x1 + pitch || ny2 < b.y0 - pitch || ny2 > b.y1 + pitch) break;
-                if (isOcc(nx2, ny2)) break;                        // 已占位: 收尾, 不撞线
-                x = nx2; y = ny2; prevA = a;
-                pts.push([x, y]);
-                cum += Math.abs(dA);
-                if (cum > Math.PI * 0.8) break;                    // 分段: 本段到此为止(放宽阈值, 线更长更连贯)
-            }
-            return pts;
-        }
-        for (var sy = b.y0 + seedStep * 0.5; sy < b.y1 && guard < 20000; sy += seedStep) {
-            for (var sx = b.x0 + seedStep * 0.5; sx < b.x1 && guard < 20000; sx += seedStep) {
-                if (isOcc(sx, sy) || !openArea(sx, sy)) continue;
-                var back = traceOne(sx, sy, -1);
-                back.reverse();
-                var line = back.concat([[sx, sy]], traceOne(sx, sy, 1));
-                if (line.length < 3) continue;   // 太短就不画、也不占位, 让邻格种子把空隙补上
-                for (var mi = 0; mi < line.length; mi++) mark(line[mi][0], line[mi][1]);
-                polys.push(offsetPolyline(line, cfg.linePx / 2));
-                guard++;
-            }
-        }
-        return polys.length ? polys : genFlow(b, cfg);
+    // Keep the original flow's wave in quiet areas. Blend in the tangent
+    // modulo pi so a vertical edge cannot reverse a stroke mid-trace.
+    function colorDirection(F,cfg,b) {
+        var co=Math.cos(cfg.dirRad), si=Math.sin(cfg.dirRad), rate=2*Math.PI/lightPeriod(cfg);
+        var slope=Math.min(.65,Math.abs(cfg.ampPx || 0)*rate), power=cfg.light || 0;
+        var nx=F.nx, ny=F.ny, sx=nx/F.x1, sy=ny/F.y1;
+        return function (x,y) {
+            var u=clamp(x*sx-.5,0,nx-1), v=clamp(y*sy-.5,0,ny-1);
+            var ix=Math.floor(u), iy=Math.floor(v), a=iy*nx+ix, d=ix+1<nx?1:0;
+            var c=iy+1<ny?a+nx:a, f=u-ix, g=v-iy;
+            var p=(1-f)*(1-g), q=f*(1-g), r=(1-f)*g, s=f*g;
+            var C=F.cos2, S=F.sin2, T=F.tone;
+            var tx=p*C[a]+q*C[a+d]+r*C[c]+s*C[c+d];
+            var ty=p*S[a]+q*S[a+d]+r*S[c]+s*S[c+d];
+            var tone=p*T[a]+q*T[a+d]+r*T[c]+s*T[c+d];
+            var along=(x-b.x0)*co+(y-b.y0)*si, across=(y-b.y0)*co-(x-b.x0)*si;
+            var base=cfg.dirRad+(.18+.43*power)*tone+
+                Math.atan(slope*Math.cos(rate*(along+.24*power*across)+1.2*tone));
+            var m=Math.sqrt(tx*tx+ty*ty);
+            if (m<.001) return base;
+            var angle=.5*Math.atan2(ty,tx);
+            var blend=(.78+.19*power)*smooth(m/.50);
+            // A near-orthogonal boundary should stay continuous on both sides
+            // even when the preferred wave crosses zero.
+            var delta=angle-cfg.dirRad;
+            delta-=Math.PI*Math.floor(delta/Math.PI+.5);
+            if (delta< -1.38) delta+=Math.PI;
+            return base+blend*(cfg.dirRad+delta-base);
+        };
     }
+    function genColorFlow(b,cfg) {
+        var F=cfg.colorField, dir=colorDirection(F,cfg,b);
+        var pitch=cfg.linePx+cfg.gapMidPx, step=pitch*.58;
+        var x0=b.x0-pitch, x1=b.x1+pitch, y0=b.y0-pitch, y1=b.y1+pitch;
+        var cols=Math.ceil((x1-x0)/pitch)+3, rows=Math.ceil((y1-y0)/pitch)+3;
+        if (cols*rows>1200000) throw Error('顺势流线采样范围过大，请增大中隙或分区生成');
+        var bins=[], polys=[], points=0;
+        var minDist=Math.max(.91*pitch,cfg.linePx+cfg.gapDensePx), avoid2=minDist*minDist;
+        // Keep each row small. ExtendScript becomes very slow on flat
+        // arrays with hundreds of thousands of occupied indices.
+        function blocked(x,y) {
+            var cx=1+Math.floor((x-x0)/pitch), cy=1+Math.floor((y-y0)/pitch);
+            for (var row=cy-1;row<=cy+1;row++) for (var j=cx-1;j<=cx+1;j++) {
+                var z=bins[row] && bins[row][j]; if (!z) continue;
+                for (var i=0;i<z.length;i+=2) {
+                    var dx=x-z[i], dy=y-z[i+1];
+                    if (dx*dx+dy*dy<avoid2) return true;
+                }
+            }
+            return false;
+        }
+        function trace(x,y,sign) {
+            var out=[], angle=dir(x,y), turn=0;
+            for (var j=0;j<900;j++) {
+                var diff=dir(x+.5*sign*step*Math.cos(angle),y+.5*sign*step*Math.sin(angle))-angle;
+                diff-=Math.PI*Math.floor(diff/Math.PI+.5);
+                if (Math.abs(diff)>.85) break;
+                diff=clamp(diff,-.25,.25);
+                angle+=diff; turn+=Math.abs(diff);
+                if (turn>Math.PI*.93) break; // opposite ends must not lap each other
+                x=Math.round((x+sign*step*Math.cos(angle))*100000)/100000;
+                y=Math.round((y+sign*step*Math.sin(angle))*100000)/100000;
+                if (x<x0 || x>x1 || y<y0 || y>y1 || blocked(x,y)) break;
+                out.push([x,y]);
+            }
+            return out;
+        }
+        // Grow adjacent strokes along local normals, then scan uncovered
+        // pockets. Store only accepted samples to avoid stubs blocking a gap.
+        function seed(x,y) {
+            // Keep integration deterministic across the Photoshop and preview
+            // math libraries. Tiny differences otherwise cascade at collisions.
+            x=Math.round(x*100000)/100000; y=Math.round(y*100000)/100000;
+            if (x<b.x0 || x>b.x1 || y<b.y0 || y>b.y1 || blocked(x,y)) return;
+            if (gridRectOutside(cfg.regionGrid,x-pitch,y-pitch,x+pitch,y+pitch)) return;
+            var back=trace(x,y,-1), front=trace(x,y,1);
+            if (back.length+front.length<4) return;
+            var line=back.reverse().concat([[x,y]],front);
+            for (var k=0;k<line.length;k++) {
+                var pt=line[k], cx=1+Math.floor((pt[0]-x0)/pitch), cy=1+Math.floor((pt[1]-y0)/pitch);
+                if (!bins[cy]) bins[cy]=[];
+                if (!bins[cy][cx]) bins[cy][cx]=[];
+                bins[cy][cx].push(pt[0],pt[1]);
+            }
+            var simple=rdpOpen(line,Math.min(.06*cfg.linePx,.08*cfg.gapMidPx));
+            var poly=offsetPolyline(simple,cfg.linePx/2);
+            polys.push(poly); points+=poly.length;
+            if (points>250000 || polys.length>60000) throw Error('顺势流线超出路径预算，请提高色差阈值或加大中隙');
+            return line;
+        }
+        function grow(x,y) {
+            var first=seed(x,y);
+            if (!first) return;
+            var queue=[first];
+            for (var n=0;n<queue.length;n++) {
+                var line=queue[n]; queue[n]=null;
+                for (var k=2;k<line.length-1;k+=7) {
+                    var p=line[k], angle=dir(p[0],p[1]);
+                    var gap=lightGap(cfg,gapFor(b,cfg,p[0],p[1]),cellLight(cfg,p[0],p[1]));
+                    var dist=Math.max(minDist+.04*pitch,cfg.linePx+gap);
+                    var dx=-dist*Math.sin(angle),dy=dist*Math.cos(angle);
+                    for (var s=-1;s<=1;s+=2) {
+                        var next=seed(p[0]+s*dx,p[1]+s*dy);
+                        if (next) queue.push(next);
+                    }
+                }
+            }
+        }
+        grow((b.x0+b.x1)/2,(b.y0+b.y1)/2);
+        for (var y=b.y0+pitch*.25;y<b.y1;y+=pitch*.78)
+            for (var x=b.x0+pitch*.25;x<b.x1;x+=pitch*.78) grow(x,y);
+        return polys.length?polys:genFlow(b,cfg);
+    }
+
+
     function tri(u) { var f = u - Math.floor(u); return f < 0.5 ? 4 * f - 1 : 3 - 4 * f; }
     function parallelFamily(b, cfg, dispFn, samples) {
         var p = projections(b, cfg);
@@ -2052,24 +2497,31 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         return polys;
     }
     function genWave(b, cfg) {
+        if (cfg.light) return genLightCurves(b,cfg,'wave');
         var amp = cfg.ampPx || 0, wave = cfg.wavePx || 1;
         return parallelFamily(b, cfg, function (t) { return amp * Math.sin(2 * Math.PI * t / wave); }, 24);
     }
     function genZigzag(b, cfg) {
+        if (cfg.light) return genLightCurves(b,cfg,'zigzag');
         var amp = cfg.ampPx || 0, wave = cfg.wavePx || 1;
         return parallelFamily(b, cfg, function (t) { return amp * tri(t / wave); }, 40);
     }
+    function branchStep(t,side,cfg,sinBa,pitch) {
+        if (!cfg.light) return pitch;
+        var u=2*Math.PI*t/lightPeriod(cfg);
+        return (cfg.linePx+lightGap(cfg,cfg.gapMidPx,Math.sin(2*u+0.7*Math.sin(u)+side*Math.PI)))/sinBa;
+    }
     function genChevron(b, cfg) {
-        var p = projections(b, cfg), ba = cfg.branchAngleRad || (Math.PI / 4), polys = [];
+        var p = projections(b, cfg), ba = clamp(cfg.branchAngleRad || (Math.PI / 4), Math.PI/12, Math.PI/2), polys = [];
         polys.push(offsetPolyline([[p.cx + p.tmin * p.dx, p.cy + p.tmin * p.dy], [p.cx + p.tmax * p.dx, p.cy + p.tmax * p.dy]], cfg.linePx / 2));
-        var sinBa = Math.sin(ba); if (sinBa < 0.2) sinBa = 0.2;
+        var sinBa = Math.sin(ba);
         var pitch = (cfg.linePx + cfg.gapMidPx) / sinBa;
-        var L = (p.smax - p.smin) + cfg.linePx;
+        var L = Math.max(-p.smin, p.smax) / sinBa + cfg.linePx;
         for (var s = 0; s < 2; s++) {
             var ang = cfg.dirRad + (s === 0 ? ba : -ba);
             var vx = Math.cos(ang), vy = Math.sin(ang);
-            var startT = p.tmin + (s === 0 ? 0 : pitch / 2);
-            for (var t = startT; t <= p.tmax + pitch; t += pitch) {
+            var startT = p.tmin - L + (s === 0 ? 0 : pitch / 2);
+            for (var t = startT; t <= p.tmax + L + pitch; t += branchStep(t, s, cfg, sinBa, pitch)) {
                 var S = [p.cx + t * p.dx, p.cy + t * p.dy];
                 var rb = ribbon2(S[0], S[1], S[0] + L * vx, S[1] + L * vy, cfg.linePx / 2);
                 if (rb) polys.push(rb);
@@ -2078,18 +2530,20 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         return polys;
     }
     function genFeather(b, cfg) {
-        var p = projections(b, cfg), ba = cfg.branchAngleRad || (Math.PI / 4), polys = [];
+        var p = projections(b, cfg), ba = clamp(cfg.branchAngleRad || (Math.PI / 4), Math.PI/12, Math.PI/2), polys = [];
         polys.push(offsetPolyline([[p.cx + p.tmin * p.dx, p.cy + p.tmin * p.dy], [p.cx + p.tmax * p.dx, p.cy + p.tmax * p.dy]], cfg.linePx / 2));
-        var sinBa = Math.sin(ba); if (sinBa < 0.2) sinBa = 0.2;
+        var sinBa = Math.sin(ba);
         var pitch = (cfg.linePx + cfg.gapMidPx) / sinBa;
-        var L = (p.smax - p.smin) + cfg.linePx;
+        var L = Math.max(-p.smin, p.smax) / sinBa + cfg.linePx;
         for (var s = 0; s < 2; s++) {
-            var a0 = cfg.dirRad + (s === 0 ? ba : -ba), a1 = cfg.dirRad + (s === 0 ? ba * 2.2 : -ba * 2.2);
-            var startT = p.tmin + (s === 0 ? 0 : pitch / 2);
-            for (var t = startT; t <= p.tmax + pitch; t += pitch) {
+            var endAngle = Math.min(ba*(1.65-(cfg.light||0)*0.32), Math.PI/2);
+            var a0 = cfg.dirRad + (s === 0 ? ba : -ba), a1 = cfg.dirRad + (s === 0 ? endAngle : -endAngle);
+            var startT = p.tmin - L + (s === 0 ? 0 : pitch / 2);
+            for (var t = startT; t <= p.tmax + L + pitch; t += branchStep(t, s, cfg, sinBa, pitch)) {
                 var S = [p.cx + t * p.dx, p.cy + t * p.dy], pts = [];
                 for (var i = 0; i <= 8; i++) {
                     var u = i / 8, ang = a0 + (a1 - a0) * u, len = L * u;
+                    if (cfg.light) ang+=(s===0?1:-1)*0.11*cfg.light*Math.sin(2*Math.PI*u);
                     pts.push([S[0] + len * Math.cos(ang), S[1] + len * Math.sin(ang)]);
                 }
                 polys.push(offsetPolyline(pts, cfg.linePx / 2));
@@ -2098,6 +2552,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         return polys;
     }
     function genBilateral(b, cfg) {
+        if (cfg.light) return genLightCurves(b,cfg,'bilateral');
         var p = projections(b, cfg), polys = [], ss = p.smin, amp = cfg.ampPx || 0, wave = cfg.wavePx || 1;
         var gapBand = cfg.linePx + cfg.gapMidPx;
         while (ss <= p.smax) {
@@ -2131,17 +2586,20 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
     function genHerringbone(b, cfg) {
         // 单元 = 基准间距的 2~5 倍; 行距 = 单元/2, 斜线间法向净距 ≈ 0.7×行距 ≥ 基准间距
         var p = projections(b, cfg), cell = unitCellPx(cfg, 2, 5), half = cfg.linePx / 2, polys = [];
-        var row = p.smin;
+        var row = p.smin - cell/2;
         while (row <= p.smax + cell) {
             var pts = [], t = p.tmin, up = true;
-            while (t < p.tmax) {
+            while (t < p.tmax + cell / 2) {
                 var o = row + (up ? cell / 2 : -cell / 2);
                 pts.push([p.cx + t * p.dx + o * p.nx, p.cy + t * p.dy + o * p.ny]);
                 t += cell / 2;
                 up = !up;
             }
-            if (pts.length >= 2) polys.push(offsetPolyline(pts, half));
-            row += cell / 2;
+            // 人字纹相邻线段斜率 ±2，转角处按法向线宽补偿。
+            if (pts.length >= 2) polys.push(offsetPolyline(pts, half*(cfg.light?Math.sqrt(5):1)));
+            var hStep = cell/2;
+            if (cfg.light) hStep *= (cfg.linePx+lightGap(cfg,cfg.gapMidPx,Math.cos(4*Math.PI*row/lightPeriod(cfg))))/(cfg.linePx+cfg.gapMidPx);
+            row += hStep;
         }
         return polys;
     }
@@ -2154,8 +2612,9 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var rowStep = cell + pitch;              // 行带高 = cell, 行间再留一个基准净距
         var rows = Math.max(1, Math.round((p.smax - p.smin) / rowStep));
         for (var r = 0; r < rows; r++) {
-            var o = p.smin + rowStep * (r + 0.5), pts = [], t = p.tmin;
-            var ph = (r % 2) ? cell : 0;   // 隔行错相
+            var o = p.smin + rowStep * (r + 0.5), pts = [], t = p.tmin - cell*2;
+            var ph = (r % 2) ? cell : 0;
+            if (cfg.light) ph+=cfg.light*cell*0.48*Math.sin(2*Math.PI*o/lightPeriod(cfg));   // 隔行错相
             pts.push([p.cx + (t + ph) * p.dx + o * p.nx, p.cy + (t + ph) * p.dy + o * p.ny]);
             while (t < p.tmax + cell * 2) {
                 var s1 = o + cell / 2;
@@ -2179,18 +2638,21 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var cut = w + gap, cell = L + cut;
         var bend = Math.min(Math.abs(cfg.ampPx), L * 0.30);
         var slope = Math.PI * bend / cell;
+        if (cfg.light) slope*=1+1.36*cfg.light*cell/lightPeriod(cfg);
         var pitch = (w + cfg.gapMidPx) * Math.sqrt(1 + slope * slope);
         // This Lipschitz bound guarantees normal clearance between translated
         // curves, even at the steepest part of a wave. Length no longer sets pitch.
         for (var ss = p.smin - bend, row = 0; ss <= p.smax + bend; ss += pitch, row++) {
             var phase = (row % 2) * cell / 2;
+            if (cfg.light) phase+=cfg.light*cell*0.42*Math.sin(4*Math.PI*ss/lightPeriod(cfg));
             var first = Math.floor((p.tmin - phase) / cell) - 1;
             var last = Math.ceil((p.tmax - phase) / cell) + 1;
             for (var j = first; j < last; j++) {
                 var pts = [];
-                for (var k = 0; k <= 24; k++) {
-                    var t = j * cell + phase + cut / 2 + L * k / 24;
-                    var sn = ss + bend * Math.sin(Math.PI * t / cell);
+                var samples = cfg.light ? 10 : 24;
+                for (var k = 0; k <= samples; k++) {
+                    var t = j * cell + phase + cut / 2 + L * k / samples;
+                    var sn = ss + bend * Math.sin(Math.PI * t / cell + (cfg.light||0)*0.68*Math.sin(2*Math.PI*t/lightPeriod(cfg)));
                     pts.push([p.cx + t * p.dx + sn * p.nx, p.cy + t * p.dy + sn * p.ny]);
                 }
                 polys.push(offsetPolyline(pts, w / 2));
@@ -2205,14 +2667,6 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var corners = [[b.x0, b.y0], [b.x1, b.y0], [b.x0, b.y1], [b.x1, b.y1]], R = 0;
         for (var k = 0; k < 4; k++) { var dx = corners[k][0] - cx, dy = corners[k][1] - cy; var d = Math.sqrt(dx * dx + dy * dy); if (d > R) R = d; }
         return R;
-    }
-    /* 中心类纹样的起始半径按线宽与净隙推导，避免只生成少数射线。 */
-    function defaultInnerRadius(cfg, R) {
-        if (cfg.innerRadiusPx > 0) return Math.max(cfg.innerRadiusPx, cfg.linePx);
-        var pitch = cfg.linePx + cfg.gapMidPx;
-        var r0 = Math.max(cfg.linePx * 4, pitch * 8);
-        if (R && r0 > R * 0.6) r0 = R * 0.6;
-        return Math.max(r0, cfg.linePx);
     }
     function withDir(cfg, ang) { var o = {}; for (var k in cfg) o[k] = cfg[k]; o.dirRad = ang; return o; }
     // 圆弧分段数按弦高(0.25px)计算, 不再固定 400 段, 大半径时点数可减到 1/3
@@ -2247,21 +2701,29 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
     }
     function genFan(b, cfg) {
         var cx = cfg.cxPx, cy = cfg.cyPx, R = maxDistFrom(b, cx, cy) + cfg.linePx + cfg.gapSparsePx;
-        var r0 = defaultInnerRadius(cfg, R);
-        var arc = cfg.fanArcRad || (Math.PI * 2 / 3), base = cfg.dirRad - arc / 2;
+        var r0 = cfg.innerRadiusPx > 0 ? Math.max(cfg.innerRadiusPx, cfg.linePx) : cfg.linePx;
+        if (r0 >= R) return [];
+        var arc = clamp(cfg.fanArcRad || 2*Math.PI, 0.001, 2*Math.PI), base = cfg.dirRad - arc / 2;
+        var full = arc >= 2*Math.PI - 1e-8;
         var target = cfg.linePx + cfg.gapDensePx;
         var n = Math.max(1, Math.floor(arc * r0 / target)), step = arc / n, polys = [];
         function fill(a0, a1, depth) {
-            if (depth >= 8) return;
+            if (depth >= 16) return;
             var mid = (a0 + a1) / 2;
             // A new branch starts where its nearest neighbour has enough room.
             var start = Math.max(r0, 2 * target / (a1 - a0));
+            if (cfg.light) {
+                var ray = 6*(mid-cfg.dirRad);
+                var separation=lightGap(cfg,cfg.gapMidPx,Math.cos(ray));
+                mid+=0.095*cfg.light*(a1-a0)*Math.sin(ray);
+                start=Math.max(r0,(cfg.linePx+separation)/Math.min(mid-a0,a1-mid));
+            }
             if (start >= R) return;
             polys.push(wedge(cx, cy, start, R, mid, cfg.linePx));
             fill(a0, mid, depth + 1);
             fill(mid, a1, depth + 1);
         }
-        for (var i = 0; i <= n; i++)
+        for (var i = 0; i < (full ? n : n+1); i++)
             polys.push(wedge(cx, cy, r0, R, base + step * i, cfg.linePx));
         for (var j = 0; j < n; j++) fill(base + step * j, base + step * (j + 1), 0);
         return polys;
@@ -2269,13 +2731,25 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
     function genConcentric(b, cfg) {
         var cx = cfg.cxPx, cy = cfg.cyPx, R = maxDistFrom(b, cx, cy) + cfg.linePx, polys = [];
         var r = cfg.innerRadiusPx + cfg.linePx / 2, guard = 0; if (r < cfg.linePx) r = cfg.linePx;
-        while (r < R && guard < 100000) { polys.push(circleRibbon(cx, cy, r, cfg.linePx / 2)); r += cfg.linePx + cfg.gapMidPx; guard++; }
+        var freq=4*Math.PI/lightPeriod(cfg), focus=cfg.focus || 0;
+        while (r < R && guard < 100000) {
+            var pulse=Math.sin(freq*r + focus*2.1);
+            // 涟漪保留三个波源，侧波在主波间分组出现，避免整片三重交叠。
+            var keep=!cfg.light || !focus || (guard+(focus>0?1:0))%3===0 || pulse>1.6-1.25*cfg.light;
+            if (keep) polys.push(circleRibbon(cx, cy, r, cfg.linePx / 2));
+            r+=cfg.linePx+lightGap(cfg,cfg.gapMidPx,pulse);
+            guard++;
+        }
         return polys;
     }
     function genRipple(b, cfg) {
         var d = cfg.wavePx || 40, polys = [];
         for (var k = -1; k <= 1; k++) {
             var cc = {}; for (var key in cfg) cc[key] = cfg[key];
+            if (cfg.light) {
+                cc.focus=k;
+                d=Math.min(cfg.wavePx || 40,Math.max(b.x1-b.x0,b.y1-b.y0)*0.37);
+            }
             cc.cxPx = cfg.cxPx + k * d * Math.cos(cfg.dirRad);
             cc.cyPx = cfg.cyPx + k * d * Math.sin(cfg.dirRad);
             polys = polys.concat(genConcentric(b, cc));
@@ -2283,14 +2757,39 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         return polys;
     }
     function genVortex(b, cfg) {
-        var cx = cfg.cxPx, cy = cfg.cyPx, R = maxDistFrom(b, cx, cy);
-        var a = cfg.innerRadiusPx + cfg.linePx; if (a < cfg.linePx) a = cfg.linePx;
-        var grow = (cfg.linePx + cfg.gapMidPx) / (2 * Math.PI), thMax = (R - a) / grow; if (thMax <= 0) return [];
-        var steps = 600, polys = [];
-        for (var arm = 0; arm < 2; arm++) {
-            var pts = [];
-            for (var i = 0; i <= steps; i++) { var th = thMax * i / steps + arm * Math.PI, r = a + grow * (thMax * i / steps); pts.push([cx + r * Math.cos(th), cy + r * Math.sin(th)]); }
-            polys.push(offsetPolyline(pts, cfg.linePx / 2));
+        var cx = cfg.cxPx, cy = cfg.cyPx, pitch = cfg.linePx + cfg.gapMidPx;
+        var R = maxDistFrom(b,cx,cy) + 2*pitch, start = cfg.innerRadiusPx + cfg.linePx;
+        // 双臂各自每圈前进两个节距，按半径控制弦误差。分段共用接缝法线。
+        var grow = pitch/Math.PI, polys = [], total = 0;
+        for (var arm=0; arm<2; arm++) {
+            var top=[], bottom=[], r=start, th=cfg.dirRad+arm*Math.PI;
+            while (r <= R) {
+                if (cfg.light) {
+                    // 两臂使用同一径向速度场，相差半圈，疏密光带随半径推进。
+                    var band = Math.sin(4*Math.PI*(r-start)/lightPeriod(cfg));
+                    grow=(cfg.linePx+lightGap(cfg,cfg.gapMidPx,band))/Math.PI;
+                }
+                var co=Math.cos(th), si=Math.sin(th);
+                var h=cfg.linePx/(2*Math.sqrt(r*r+grow*grow));
+                var nx=h*(r*co+grow*si), ny=h*(r*si-grow*co);
+                var x=cx+r*co, y=cy+r*si;
+                top.push([x+nx,y+ny]); bottom.push([x-nx,y-ny]);
+                if (top.length===480 || r===R) {
+                    if (top.length>=2) {
+                        var strip=top.concat(bottom.slice(0).reverse()), bb=polysBBox([strip]);
+                        if (!gridRectOutside(cfg.regionGrid,bb[0],bb[1],bb[2],bb[3])) {
+                            total+=strip.length;
+                            if (total>250000) throw new Error('涡旋纹超过安全预算，请增大线距或拆分区域');
+                            polys.push(strip);
+                        }
+                    }
+                    if (r===R) break;
+                    top=[top[top.length-1]]; bottom=[bottom[bottom.length-1]];
+                }
+                var dt=Math.min(0.26,Math.sqrt(0.64*cfg.linePx/r),(R-r)/grow);
+                if (!(dt>0)) break;
+                th+=dt; r=Math.min(R,r+grow*dt);
+            }
         }
         return polys;
     }
@@ -2302,18 +2801,47 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var mid = (R + inner) / 2, petalRadius = (R - inner) / 2;
         for (var k = 0; k < n; k++) {
             var ang = k * 2 * Math.PI / n;
-            polys.push(ellipseRibbon(cx + mid * Math.cos(ang), cy + mid * Math.sin(ang), petalRadius, w, ang, cfg.linePx / 2));
+            if (cfg.light) {
+                ang+=cfg.dirRad;
+                var lobe=0.5+0.5*Math.cos(3*ang+0.7);
+                var reach=petalRadius*(1+cfg.light*(0.24*lobe-0.09));
+                var breadth=w*(1+cfg.light*(0.24-0.47*lobe));
+                var center=inner+reach;
+                polys.push(ellipseRibbon(cx+center*Math.cos(ang),cy+center*Math.sin(ang),reach,breadth,ang,cfg.linePx/2));
+                // 只在空间足够的花瓣中保留一根短花脉。
+                var clearance=cfg.linePx+cfg.gapDensePx;
+                if (breadth>1.6*clearance && lobe<0.55*cfg.light && reach>3*clearance) {
+                    var low=center-reach*0.4, high=center+reach*0.6;
+                    polys.push(ribbon2(cx+low*Math.cos(ang),cy+low*Math.sin(ang),cx+high*Math.cos(ang),cy+high*Math.sin(ang),cfg.linePx/2));
+                }
+            } else polys.push(ellipseRibbon(cx + mid * Math.cos(ang), cy + mid * Math.sin(ang), petalRadius, w, ang, cfg.linePx / 2));
         }
         polys.push(circleRibbon(cx, cy, inner * 0.7, cfg.linePx / 2));
         return polys;
     }
 
     /* ---------------- 网格 / 几何 / 材料感纹 ---------------- */
-    function genDiamond(b, cfg) { return genFacet(b, withDir(cfg, cfg.dirRad + Math.PI / 4)).concat(genFacet(b, withDir(cfg, cfg.dirRad - Math.PI / 4))); }
-    function genTriLattice(b, cfg) { return genFacet(b, withDir(cfg, cfg.dirRad)).concat(genFacet(b, withDir(cfg, cfg.dirRad + Math.PI / 3))).concat(genFacet(b, withDir(cfg, cfg.dirRad - Math.PI / 3))); }
-    function hexRibbon(cx, cy, r, half) {
+    function genLattice(b,cfg,angles) {
+        var out=[];
+        for (var k=0;k<angles.length;k++) {
+            var cc=withDir(cfg,cfg.dirRad+angles[k]);
+            cc.bandPhase=k*Math.PI/angles.length;
+            if (cfg.light) {
+                // 多向交织仅调各自线族的节奏。三向网格的光带错开，避免同时进入密区。
+                cc.wavePx=lightPeriod(cfg)*(1+0.12*k*cfg.light);
+                // 两、三族排线叠加需增大网格单元，保留菱形、三角形的透空面积。
+                cc.weavePitch=1+cfg.light*(angles.length===3?1.05:0.55);
+            }
+            out=out.concat(genParallel(b,cc));
+        }
+        return out;
+    }
+    function genDiamond(b, cfg) { return genLattice(b,cfg,[Math.PI/4,-Math.PI/4]); }
+    function genTriLattice(b, cfg) { return genLattice(b,cfg,[0,Math.PI/3,-Math.PI/3]); }
+    function hexRibbon(cx, cy, r, half, joined) {
         var pts = [];
         for (var i = 0; i < 6; i++) { var th = Math.PI / 6 + i * Math.PI / 3; pts.push([cx + r * Math.cos(th), cy + r * Math.sin(th)]); }
+        if (joined) return joinedLoop(pts,half);
         pts.push([pts[0][0], pts[0][1]]);
         return offsetPolyline(pts, half);
     }
@@ -2327,7 +2855,20 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var half = cfg.linePx / 2, polys = [], dx = Math.sqrt(3) * r, dy = 1.5 * r, row = 0;
         for (var y = b.y0 - dy; y < b.y1 + dy; y += dy) {
             var off = (row % 2) * dx / 2;
-            for (var x = b.x0 - dx + off; x < b.x1 + dx; x += dx) polys.push(hexRibbon(x, y, e, half));
+            for (var x = b.x0 - dx + off; x < b.x1 + dx; x += dx) {
+                if (!cfg.light) { polys.push(hexRibbon(x,y,e,half)); continue; }
+                if (gridRectOutside(cfg.regionGrid,x-r,y-r,x+r,y+r)) continue;
+                var glow=cellLight(cfg,x-b.x0,y-b.y0);
+                var radius=e*(1-cfg.light*0.12*(1-glow));
+                polys.push(hexRibbon(x,y,radius,half,true));
+                // 蜂房内的短棱沿三条对角线切换，保留外围六条边。
+                var len=radius*0.866-(cfg.linePx+cfg.gapDensePx);
+                if (len>=half && glow>1-1.65*cfg.light) {
+                    var a=Math.round((1+glow)*1.15)*Math.PI/3;
+                    var vx=len*Math.cos(a), vy=len*Math.sin(a);
+                    polys.push(ribbon2(x-vx,y-vy,x+vx,y+vy,half));
+                }
+            }
             row++;
         }
         return polys;
@@ -2346,8 +2887,10 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             for (var x = b.x0 - d + off; x < b.x1 + d; x += d * 2) {
                 var e = d - pitch / 2;                                   // 轮廓按半净隙内缩, 相邻菱形之间留净距
                 if (e < d * 0.3) e = d * 0.3;
+                var cross=cfg.light && cellLight(cfg,x-b.x0,y-b.y0)>1-cfg.light;
+                if (cfg.light) e-=cfg.light*pitch*0.24;
                 var c = [[x, y - e], [x + e, y], [x, y + e], [x - e, y]];
-                polys.push(offsetPolyline(c.concat([c[0]]), half));
+                polys.push(cfg.light ? joinedLoop(c,half) : offsetPolyline(c.concat([c[0]]), half));
                 var cuts = [];                                           // 内圈顶点处需要让开的区间
                 for (var k = 1; k <= 2; k++) {
                     var ek = e - k * 2 * pitch;
@@ -2355,7 +2898,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     cuts.push([x - ek - pitch, x - ek + pitch]);
                     cuts.push([x + ek - pitch, x + ek + pitch]);
                     var ck = [[x, y - ek], [x + ek, y], [x, y + ek], [x - ek, y]];
-                    polys.push(offsetPolyline(ck.concat([ck[0]]), innerW / 2));
+                    polys.push(cfg.light ? joinedLoop(ck,innerW/2) : offsetPolyline(ck.concat([ck[0]]), innerW / 2));
                 }
                 var segs = [[x - e, x + e]];                             // 正倒三角: 水平对角线(避开内圈)
                 for (var ci = 0; ci < cuts.length; ci++) {
@@ -2370,7 +2913,8 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 }
                 for (var sj = 0; sj < segs.length; sj++) {
                     if (segs[sj][1] - segs[sj][0] < pitch) continue;      // 过短的段不要
-                    polys.push(offsetPolyline([[segs[sj][0], y], [segs[sj][1], y]], half));
+                    var axis=cross?[[x,y+segs[sj][0]-x],[x,y+segs[sj][1]-x]]:[[segs[sj][0],y],[segs[sj][1],y]];
+                    polys.push(offsetPolyline(axis,half));
                 }
             }
             y += d; rows++;
@@ -2400,6 +2944,11 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var polys = [];
         for (var g = 0; g < groups.length; g++) {
             var cx = cfg.cxPx + groups[g][0] * amp, cy = cfg.cyPx + groups[g][1] * amp;
+            if (cfg.light) {
+                var tilt=cfg.dirRad+0.35*cfg.light*g;
+                cx=cfg.cxPx+amp*(groups[g][0]*Math.cos(tilt)-groups[g][1]*Math.sin(tilt));
+                cy=cfg.cyPx+amp*(groups[g][1]*Math.cos(tilt)+groups[g][0]*Math.sin(tilt));
+            }
             var Rg = maxDistFrom(b, cx, cy) + cfg.linePx + cfg.gapSparsePx;
             var ph = g / (groups.length * n);                            // 每组相位微错开, 避免完全重合
             /* 一层射线: 条数 m, 半径区间 [rIn, rOut], 角度取上一层的相邻两条中间(2^k 间隔) */
@@ -2408,6 +2957,11 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 var span = Math.pow(2, k), off = (span - 1) / 2;
                 for (var j = 0; j < m; j++) {
                     var th = (j * span + off + ph) * step;
+                    if (cfg.light) {
+                        var beat=5*(th-cfg.dirRad)+2.0943951*g;
+                        th+=0.033*cfg.light*Math.sin(beat);
+                        if (g>0 && Math.cos(beat)<-1+0.7*cfg.light && j%2) continue;
+                    }
                     var d0 = cfg.linePx / (2 * rIn), d1 = cfg.linePx / (2 * rOut);
                     polys.push([
                         [cx + rIn * Math.cos(th - d0), cy + rIn * Math.sin(th - d0)],
@@ -2430,15 +2984,39 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         }
         return polys;
     }
+    // 格内排线必须止于各自边界，尤其在主方向不为 0° 时不能跨格叠黑。
+    function hatchBox(out,box,cfg,angle,gap) {
+        var inset=cfg.gapDensePx/2, half=cfg.linePx/2;
+        var l=box.x0+inset, r=box.x1-inset, top=box.y0+inset, bottom=box.y1-inset;
+        if (l>=r || top>=bottom || gridRectOutside(cfg.regionGrid,l,top,r,bottom)) return;
+        var poly=[[l,top],[r,top],[r,bottom],[l,bottom]], nx=-Math.sin(angle), ny=Math.cos(angle);
+        var center=((l+r)*nx+(top+bottom)*ny)/2;
+        var extent=(r-l)*Math.abs(nx)+(bottom-top)*Math.abs(ny);
+        var pitch=cfg.linePx+gap, n=Math.max(1,Math.floor((extent+gap)/pitch));
+        for (var k=0;k<n;k++) {
+            var d=center+(k-(n-1)/2)*pitch;
+            var strip=clipPlane(clipPlane(poly,nx,ny,d-half),-nx,-ny,-d-half);
+            if (strip.length>=3 && Math.abs(signedArea(strip))>cfg.linePx*half) out.push(strip);
+            if (out.length>60000) throw new Error('格内排线超过安全预算，请拆分区域');
+        }
+    }
     function genChecker(b, cfg) {
         var cell = cfg.wavePx || 24, polys = [], r = 0;
+        if (!(cell>0)) throw new Error('棋盘纹波长必须大于零');
+        if (cfg.light) cell=Math.max(6*(cfg.linePx+cfg.gapMidPx),Math.min(cell,Math.max(b.x1-b.x0,b.y1-b.y0)*0.4));
         for (var y = b.y0; y < b.y1; y += cell) {
             var c2 = 0;
             for (var x = b.x0; x < b.x1; x += cell) {
                 var cb = { x0: x, y0: y, x1: Math.min(x + cell, b.x1), y1: Math.min(y + cell, b.y1) };
                 var cc = withDir(cfg, cfg.dirRad + (((r + c2) % 2 === 0) ? 0 : Math.PI / 2));
+                if (cfg.light) {
+                    var tilt=Math.sin(1.1*(r+c2)+0.6);
+                    hatchBox(polys,cb,cfg,cc.dirRad+cfg.light*0.43*tilt,lightGap(cfg,cfg.gapMidPx,(r+c2)%2?1:-1));
+                    c2++;
+                    continue;
+                }
                 cc.gradientAxis = 'none'; cc.marginPx = 0;
-                polys = polys.concat(genFacet(cb, cc));
+                polys = polys.concat(genParallel(cb, cc));
                 c2++;
             }
             r++;
@@ -2451,6 +3029,21 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var pitch = cfg.linePx + cfg.gapMidPx;
         var L = Math.min(cfg.segLenPx || pitch * 4, pitch * 4);
         var cell = L + cfg.gapMidPx;
+        if (cfg.light) {
+            // 碳纤维按 2/2 斜纹组织排列短束，斜向高光沿着织纹移动。
+            var out=[], block=Math.max(3*pitch,cell), rowIndex=0;
+            for (var by=b.y0;by<b.y1;by+=block,rowIndex++) {
+                var colIndex=0;
+                for (var bx=b.x0;bx<b.x1;bx+=block,colIndex++) {
+                    var over=(colIndex+rowIndex)%4<2;
+                    var signal=cellLight(cfg,bx-b.x0,by-b.y0);
+                    var slant=cfg.dirRad+Math.PI/4+(over?0:Math.PI/2)+0.17*cfg.light*signal;
+                    hatchBox(out,{x0:bx,x1:bx+block,y0:by,y1:by+block},cfg,slant,
+                        lightGap(cfg,cfg.gapMidPx,(over?1:-1)*0.7+0.45*signal));
+                }
+            }
+            return out;
+        }
         var p = projections(b, withDir(cfg, cfg.dirRad + Math.PI / 4));
         var polys = [], row = 0;
         for (var ss = p.smin; ss <= p.smax; ss += pitch) {
@@ -2472,13 +3065,18 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var uc = new Array(17), us = new Array(17);
         for (var u = 0; u <= 16; u++) { var th0 = Math.PI + Math.PI * u / 16; uc[u] = Math.cos(th0); us[u] = Math.sin(th0); }
         var G = cfg.regionGrid;
-        for (var y = b.y0; y < b.y1; y += cell * 0.65) {
+        for (var y = b.y0; y < b.y1+(cfg.light?cell:0); y += cell * 0.65) {
             var off = (row % 2) * cell / 2;
-            for (var x = b.x0 + off; x < b.x1; x += cell) {
+            for (var x = b.x0 + off-(cfg.light?cell:0); x < b.x1+(cfg.light?cell:0); x += cell) {
                 /* 区域外元素直接不生成(与裁剪阶段丢弃等价, 不改变输出); 大稀疏区域能省近一半 */
-                if (G && gridRectOutside(G, x - rOut - half, y - rOut - half, x + rOut + half, y + half)) continue;
+                if (G && gridRectOutside(G, x-rOut-half, y-rOut-half-(cfg.light?rr*0.27:0), x+rOut+half, y+half)) continue;
                 var pts = [];
-                for (var i = 0; i <= 16; i++) pts.push([x + cell * 0.36 * uc[i], y + cell * 0.36 * us[i]]);
+                var glow=cfg.light ? cfg.light*cellLight(cfg,x-b.x0,y-b.y0) : 0;
+                // 保持弧端不动，在鳞片内部移动弧顶。亮带两侧的切向相反。
+                for (var i=0;i<=16;i++) {
+                    var tilt=glow*0.33*us[i]*us[i];
+                    pts.push([x+rr*(uc[i]+tilt),y+rr*us[i]*(1+0.27*glow)]);
+                }
                 polys.push(offsetPolyline(pts, half));
             }
             row++;
@@ -2488,11 +3086,18 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
     function genDash(b, cfg) {
         var p = projections(b, cfg), dash = cfg.segLenPx || 12, gap = cfg.gapMidPx;
         var cell = dash + gap, polys = [], ss = p.smin, row = 0;
+        if (!(dash>0)) throw new Error('短线长度必须大于零');
         while (ss <= p.smax) {
             var px = p.cx + ss * p.nx, py = p.cy + ss * p.ny, g = gapFor(b, cfg, px, py);
             var phase = (row % 2) * cell / 2;
+            if (cfg.light) {
+                var band=2*Math.PI*ss/lightPeriod(cfg);
+                phase+=cell*0.46*cfg.light*Math.sin(band);
+                g=lightGap(cfg,g,Math.cos(2*band));
+            }
             for (var t = p.tmin - cell + phase; t < p.tmax; t += cell) {
-                var e = Math.min(t + dash, p.tmax);
+                var shorten=cfg.light ? dash*0.34*cfg.light*(0.5+0.5*Math.sin(band+2*Math.PI*t/lightPeriod(cfg))) : 0;
+                var e = Math.min(t + dash-shorten, p.tmax);
                 var rb = ribbon2(px + t * p.dx, py + t * p.dy, px + e * p.dx, py + e * p.dy, cfg.linePx / 2);
                 if (rb) polys.push(rb);
             }
@@ -2515,11 +3120,17 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         var G = cfg.regionGrid;
         if (!(cell > 0) || !isFinite(cell) || !isFinite(r) || !isFinite(half)) throw new Error('点阵参数无效');
         var template = circleRibbon(0, 0, r, half), nodeCount = template.length;
+        var rings=[template];
+        if (cfg.light) {
+            // 用九档不同半径的空心圆形成光带，线宽不随半径缩放。
+            var minR=Math.min(r,Math.max((cfg.gapDensePx+cfg.linePx)/2,r*0.54));
+            for (var level=1;level<=8;level++) rings.push(circleRibbon(0,0,r-(r-minR)*cfg.light*level/8,half));
+        }
         var candidateCount = 0, candidateRow = 0;
         plog('点阵预检: 步距=' + cell.toFixed(3) + 'px 单点节点=' + nodeCount + ' 预算=250000节点');
-        for (var yy = b.y0; yy < b.y1; yy += cell) {
+        for (var yy = b.y0; yy < b.y1+(cfg.light?r+half:0); yy += cell) {
             var phase = (candidateRow % 2) * cell / 2;
-            for (var xx = b.x0 + phase; xx < b.x1; xx += cell) {
+            for (var xx = b.x0 + phase; xx < b.x1+(cfg.light?r+half:0); xx += cell) {
                 if (G && gridRectOutside(G, xx-r-half, yy-r-half, xx+r+half, yy+r+half)) continue;
                 candidateCount++;
                 if (candidateCount * nodeCount > 250000 || candidateCount > 60000)
@@ -2529,11 +3140,12 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             if (candidateRow % 32 === 0) plog('点阵预检进度: 行=' + candidateRow + ' 候选=' + candidateCount);
         }
         plog('点阵预检通过: 候选=' + candidateCount + ' 节点上限=' + (candidateCount*nodeCount));
-        for (var y = b.y0; y < b.y1; y += cell) {
+        for (var y = b.y0; y < b.y1+(cfg.light?r+half:0); y += cell) {
             var off = (row % 2) * cell / 2;
-            for (var x = b.x0 + off; x < b.x1; x += cell) {
+            for (var x = b.x0 + off; x < b.x1+(cfg.light?r+half:0); x += cell) {
                 if (G && gridRectOutside(G, x - r - half, y - r - half, x + r + half, y + r + half)) continue;
                 var dot = [];
+                if (cfg.light) template=rings[Math.round(4+4*cellLight(cfg,x-b.x0,y-b.y0))];
                 for (var di = 0; di < template.length; di++) dot.push([x + template[di][0], y + template[di][1]]);
                 dot._bb = [x-r-half, y-r-half, x+r+half, y+r+half];
                 polys.push(dot);
@@ -2559,29 +3171,8 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         }
         return inside;
     }
-    /* ---------------- 区域裁剪: 只保留真正落在区域里的纹样 ----------------
-     * 001 实测: 失败的大层都是"大 bbox + 稀疏内容"——图层13 的 bbox 是 1666x770, 但不透明像素
-     * 只占 7.8%, 图层48 只有 1.6%。纹样是按 bbox 生成的, 于是十几倍的线都落在区域外, 既撞安全
-     * 预算又白建形状层(蒙版本来也会把它们裁掉)。这里用偶数交叉规则判断"点是否在区域内"(孔洞天然
-     * 算对), 沿多边形轮廓取样, 一条都不在区域内的就丢掉。结果与蒙版裁切后的成品一致;
-     * contour/topographic 这类本来就贴着区域轮廓生成的纹样不筛。
-     *
-     * 加速(2026-09-17, v0.3): 原实现每个采样点都遍历候选子路径的全部节点做 even-odd,
-     * 大区域(子路径上千、节点数万)时单层要 5-7 分钟(010 实测 Velvet_S 425 秒 / hot stamp 334 秒)。
-     * 现改为"细网格奇偶栅格":
-     *   1) 区域子路径的每条线段按 DDA 写入细网格, 同时把线段记进它经过的每个格子;
-     *   2) 逐行扫描线在格心求奇偶(区域外→内翻转) → 每格的"格心内外";
-     *   3) 查询任意点: 无边界格用格心奇偶；边界格用所在行的线段做半开区间射线判定，
-     *      避免格心恰在边界/顶点时漏算交点。
-     *   4) 多边形先用面积和(前缀和)O(1) 判断"包围盒内是否全是没有线段的格子", 是则整块一次判定。
-     * 结果与原逐点采样一致(不降生成质量), 大层从几分钟降到几秒。 */
-    function segIntersect(ax, ay, bx, by, cx, cy, dx2, dy2) {
-        var d1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-        var d2 = (bx - ax) * (dy2 - ay) - (by - ay) * (dx2 - ax);
-        var d3 = (dx2 - cx) * (ay - cy) - (dy2 - cy) * (ax - cx);
-        var d4 = (dx2 - cx) * (by - cy) - (dy2 - cy) * (bx - cx);
-        return ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0));
-    }
+    /* 区域裁剪：按网格登记轮廓边，用逐行奇偶判断整格内外。带边的格子保守保留，
+     * 由 Photoshop 组矢量蒙版精确裁切，避免用离散采样点猜测线段是否穿过细小区域。 */
     function buildParityGrid(subs, cellPx) {
         var bb = subsBBox(subs);
         if (!bb) return null;
@@ -2630,10 +3221,10 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             }
         }
         for (var p = 0; p < subs.length; p++) {
-            var pts = subs[p].entireSubPath, n = pts.length;
+            var pts = regionLoops(subs)[p], n = pts.length;
             if (n < 3) continue;
             for (var j = 0; j < n; j++) {
-                var a = pts[j].anchor, b = pts[(j + 1) % n].anchor;
+                var a = pts[j], b = pts[(j + 1) % n];
                 addEdge(a[0], a[1], b[0], b[1]);
             }
         }
@@ -2711,8 +3302,8 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
             G = buildParityGrid(subs, cellFine);
         }
         if (!G) return { polys: polys, dropped: 0 };
-        var step = Math.max(stepPx || 6, 2), out = [], dropped = 0;
-        var bb = G.bb, cell = G.cell, cols = G.cols, rows = G.rows;
+        var pad = Math.max((stepPx || 0)/2, 0.5), out = [], dropped = 0;
+        var cell = G.cell;
         for (var i = 0; i < polys.length; i++) {
             var p = polys[i];
             if (!p || p.length < 3) { dropped++; continue; }
@@ -2727,28 +3318,19 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     if (pt[1] < py0) py0 = pt[1]; if (pt[1] > py1) py1 = pt[1];
                 }
             }
-            var keep = false;
-            /* 快速路径: 包围盒完全落在区域 bbox 内、且范围内没有带线段的格子 → 整块同内外, 一次判定 */
-            if (px0 >= bb[0] && py0 >= bb[1] && px1 <= bb[2] && py1 <= bb[3]) {
-                var c0 = Math.floor((px0 - bb[0]) / cell), c1 = Math.floor((px1 - bb[0]) / cell);
-                var r0 = Math.floor((py0 - bb[1]) / cell), r1 = Math.floor((py1 - bb[1]) / cell);
-                if (c0 < 0) c0 = 0; if (c1 >= cols) c1 = cols - 1;
-                if (r0 < 0) r0 = 0; if (r1 >= rows) r1 = rows - 1;
-                var s0 = G.sat, w = G.w;
-                var ec = s0[(r1 + 1) * w + (c1 + 1)] - s0[r0 * w + (c1 + 1)] - s0[(r1 + 1) * w + c0] + s0[r0 * w + c0];
-                if (ec === 0) {
-                    if (G.par[r0 * cols + c0] === 1) out.push(p); else dropped++;
-                    continue;
-                }
-            }
+            // 只剔除确定不相交的元素。逐点命中测试会漏掉窄岛，也会在碎片多时反复扫描整行边。
+            if (gridRectOutside(G,px0-pad,py0-pad,px1+pad,py1+pad)) { dropped++; continue; }
+            var keep = Math.max(px1-px0,py1-py0) <= cell*2;
             for (var j = 0; j < p.length && !keep; j++) {
-                var a = p[j], b2 = p[(j + 1) % p.length];
-                var dx = b2[0] - a[0], dy = b2[1] - a[1];
-                var len = Math.sqrt(dx * dx + dy * dy);
-                var nSeg = Math.max(1, Math.ceil(len / step));
-                for (var s = 0; s <= nSeg; s++) {
-                    var t = s / nSeg;
-                    if (gridPointInside(G, a[0] + dx * t, a[1] + dy * t)) { keep = true; break; }
+                var a = p[j], b2 = p[(j+1) % p.length];
+                var dx = b2[0]-a[0], dy = b2[1]-a[1];
+                var nSeg = Math.max(1,Math.ceil(Math.max(Math.abs(dx),Math.abs(dy))/cell));
+                var x = a[0], y = a[1];
+                for (var k=1; k<=nSeg; k++) {
+                    var u = a[0]+dx*k/nSeg, v = a[1]+dy*k/nSeg;
+                    if (!gridRectOutside(G, Math.min(x,u)-pad,Math.min(y,v)-pad,
+                        Math.max(x,u)+pad,Math.max(y,v)+pad)) { keep=true; break; }
+                    x=u; y=v;
                 }
             }
             if (keep) out.push(p); else dropped++;
@@ -2807,13 +3389,32 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         }
         return offsets;
     }
-    function genContour(subs, cfg) {
-        var polys = [], polyList = [], bestA = 0, refSign = 0, i, j;
-        for (i = 0; i < subs.length; i++) {
-            var pts = subs[i].entireSubPath, poly = [];
-            for (j = 0; j < pts.length; j++) poly.push([pts[j].anchor[0], pts[j].anchor[1]]);
-            polyList.push(poly);
+    // 先偏移轮廓的真实转角，再沿内圈插值。不在长直边上预插锚点，
+    // 避免拐角先收缩、直边采样点却越过拐角而形成大片交叉线。
+    function joinedLoop(ring,half) {
+        var normals=computeOffsets(ring), inside=[], outside=[];
+        for (var j=0;j<=ring.length;j++) {
+            var k=j%ring.length, a=ring[k], dx=normals[k][0]*half, dy=normals[k][1]*half;
+            inside.push([a[0]+dx,a[1]+dy]);
+            outside.push([a[0]-dx,a[1]-dy]);
         }
+        return inside.concat(outside.reverse());
+    }
+    function terrainLoop(ring,d,cfg) {
+        var wave=lightPeriod(cfg), freq=2*Math.PI/wave;
+        var co=Math.cos(cfg.dirRad), si=Math.sin(cfg.dirRad);
+        var amp=cfg.light*Math.min(Math.abs(cfg.ampPx),0.036*wave,d*0.16);
+        var pts=resamplePoly(ring,wave/17,400), out=[];
+        for (var j=0;j<pts.length;j++) {
+            var x=pts[j][0], y=pts[j][1];
+            var u=freq*(x*co+y*si), v=freq*(y*co-x*si);
+            var du=amp*Math.cos(v+0.5*Math.sin(u)), dv=amp*Math.sin(u+0.4*Math.sin(v));
+            out.push([x+du*co-dv*si,y+dv*co+du*si]);
+        }
+        return out;
+    }
+    function genContour(subs, cfg, terrain) {
+        var polys = [], polyList = regionLoops(subs), bestA = 0, refSign = 0, i, j;
         for (i = 0; i < polyList.length; i++) { var a = signedArea(polyList[i]); if (Math.abs(a) > bestA) { bestA = Math.abs(a); refSign = (a >= 0) ? 1 : -1; } }
         if (bestA < 1) return [];
         var half = cfg.linePx / 2, step = cfg.linePx + cfg.gapMidPx, maxRings = 400;
@@ -2829,23 +3430,147 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 perim += Math.sqrt((pb[0] - pa[0]) * (pb[0] - pa[0]) + (pb[1] - pa[1]) * (pb[1] - pa[1]));
             }
             var spacing = Math.max(0.5, cfg.linePx / 4, perim / maxBase);
-            var base = resamplePoly(polyList[i], spacing, maxBase); if (base.length < 3) continue;
+            var base=cfg.light ? limitPoly(rdpClosed(polyList[i],cfg.linePx*0.13),maxBase)
+                : resamplePoly(polyList[i],spacing,maxBase);
+            if (base.length<3) continue;
             var baseArea = signedArea(base), offsets = computeOffsets(base);
             var d = half, ringCount = 0, prevArea = Math.abs(baseArea);
             while (ringCount < maxRings) {
                 var ring = [];
-                for (j = 0; j < base.length; j++) ring.push([base[j][0] + offsets[j][0] * d, base[j][1] + offsets[j][1] * d]);
+                for (j = 0; j < base.length; j++) {
+                    ring.push([base[j][0]+offsets[j][0]*d,base[j][1]+offsets[j][1]*d]);
+                }
                 var ra = signedArea(ring);
                 if (ra * baseArea <= 0) break;                       // 反转塌陷
                 if (Math.abs(ra) >= prevArea - 1e-6) break;          // 不再收缩
                 if (Math.abs(ra) < step * step) break;               // 中心过小
-                contourPoints += ring.length * 2;
+                if (cfg.light && terrain) ring=terrainLoop(ring,d,cfg);
+                contourPoints += (ring.length+(cfg.light?1:0))*2;
                 if (contourPoints > 250000 || polys.length >= 60000)
                     throw new Error('轮廓纹生成超过安全预算（250000节点），请拆分区域或手动加大间距；未截断纹样');
-                polys.push(offsetPolyline(ring, half));
-                prevArea = Math.abs(ra); d += step; ringCount++;
+                polys.push(cfg.light ? joinedLoop(ring,half) : offsetPolyline(ring, half));
+                prevArea = Math.abs(ra);
+                var rhythm=terrain ? 3.2 : 5;
+                d+=cfg.light ? cfg.linePx+lightGap(cfg,cfg.gapMidPx,Math.cos(rhythm*Math.PI*d/lightPeriod(cfg))) : step;
+                ringCount++;
             }
         }
+        return polys;
+    }
+
+    // 对可能局部停止的流场、内缩轮廓和花瓣纹做空白检查。逐条扫描补纹带，
+    // 排除已有线边缘及安全间隙；保留短空隙，只在大块空白补平行纹。
+    function fillVoids(polys, b, cfg) {
+        var pitch=cfg.linePx+cfg.gapMidPx, half=cfg.linePx/2;
+        var pad=half+Math.max(cfg.gapDensePx,cfg.gapMidPx), minLen=2*pitch;
+        var vertical=(b.y1-b.y0)>(b.x1-b.x0), ix=vertical?1:0, iy=1-ix;
+        var x0=(vertical?b.y0:b.x0)-pitch, x1=(vertical?b.y1:b.x1)+pitch;
+        var y0=vertical?b.x0:b.y0, y1=vertical?b.x1:b.y1;
+        var count=Math.max(1,Math.ceil((y1-y0)/pitch)), start=(y0+y1-(count-1)*pitch)/2;
+        var rows=[], points=0, spans=0, i, j, k;
+        if (count>60000) return [];
+        for (i=0;i<count;i++) rows.push([]);
+        for (i=0;i<polys.length;i++) {
+            var p=polys[i]; points+=p.length;
+            for (j=0;j<p.length;j++) {
+                var a=p[j], z=p[(j+1)%p.length];
+                var lo=Math.max(0,Math.ceil((Math.min(a[iy],z[iy])-pad-start)/pitch));
+                var hi=Math.min(count-1,Math.floor((Math.max(a[iy],z[iy])+pad-start)/pitch));
+                if (hi<lo) continue;
+                var left=Math.min(a[ix],z[ix])-pad, right=Math.max(a[ix],z[ix])+pad;
+                if (right<x0 || left>x1) continue;
+                spans+=hi-lo+1;
+                if (spans>600000) { plog('补纹检查超过区间预算，保留原纹样'); return []; }
+                for (k=lo;k<=hi;k++) rows[k].push([left,right]);
+            }
+        }
+        var out=[];
+        function byLeft(a,b2) { return a[0]-b2[0]; }
+        for (i=0;i<count;i++) {
+            var row=rows[i], x=x0, y=start+i*pitch;
+            row.sort(byLeft);
+            for (j=0;j<=row.length && x<x1;j++) {
+                var end=j===row.length?x1:Math.min(x1,row[j][0]);
+                if (end-x>=minLen) {
+                    if (points+4>250000 || polys.length+out.length>=60000) {
+                        plog('补纹超过剩余节点预算，保留原纹样'); return [];
+                    }
+                    out.push(vertical?ribbon2(y,x,y,end,half):ribbon2(x,y,end,y,half));
+                    points+=4;
+                }
+                if (j<row.length) x=Math.max(x,row[j][1]);
+            }
+        }
+        return out;
+    }
+
+    // GUI、批处理与预览使用同一个纹样入口。
+    function currentPattern(name) { return name==='content_flow' ? 'flow' : name; }
+    function patternSettings(L,dflt,scale,wpx,hpx,srcPath) {
+        var lineMm = num(L.line_mm, num(dflt.line_mm, 0.15));
+        var minLineMm = num(L.min_line_mm, num(dflt.min_line_mm, 0.10));
+        var gapDenseMm = num(L.gap_dense_mm, num(dflt.gap_dense_mm, 0.12));
+        var gapMidMm = num(L.gap_mid_mm, num(dflt.gap_mid_mm, 0.15));
+        var gapSparseMm = num(L.gap_sparse_mm, num(dflt.gap_sparse_mm, 0.20));
+        if (lineMm < minLineMm) throw new Error(srcPath + ': line_mm ' + lineMm + ' 小于 min_line_mm ' + minLineMm);
+        if (!(lineMm > 0)) throw new Error(srcPath + ': 线宽必须大于 0（为 0 会导致纹样步距为 0 而陷入死循环）');
+        if (!(gapDenseMm >= 0)) throw new Error(srcPath + ': 密隙不能小于 0');
+        if (!(gapMidMm > 0)) throw new Error(srcPath + ': 中隙必须大于 0（为 0 会导致纹样步距为 0 而陷入死循环）');
+        if (!(gapDenseMm <= gapMidMm && gapMidMm <= gapSparseMm)) throw new Error(srcPath + ': 净隙需 dense<=mid<=sparse (dense=' + gapDenseMm + ', mid=' + gapMidMm + ', sparse=' + gapSparseMm + ')');
+
+        return {
+            light: clamp(num(L.light_strength, num(dflt.light_strength, 100)), 0, 100) / 100,
+            linePx: lineMm * scale, minLinePx: minLineMm * scale,
+            gapDensePx: gapDenseMm * scale, gapMidPx: gapMidMm * scale, gapSparsePx: gapSparseMm * scale,
+            dirRad: num(L.direction_deg, num(dflt.direction_deg, 0)) * Math.PI / 180,
+            ampPx: num(L.amplitude_mm, num(dflt.amplitude_mm, 0.9)) * scale,
+            wavePx: num(L.wavelength_mm, num(dflt.wavelength_mm, 12)) * scale,
+            segLenPx: num(L.segment_length_mm, num(dflt.segment_length_mm, 2)) * scale,
+            gradientAxis: L.gradient_axis || dflt.gradient_axis || 'none',
+            denseEnd: L.dense_end || dflt.dense_end || 'bottom',
+            branchAngleRad: num(L.branch_angle_deg, num(dflt.branch_angle_deg, 45)) * Math.PI / 180,
+            fanArcRad: num(L.fan_arc_deg, num(dflt.fan_arc_deg, 360)) * Math.PI / 180,
+            petalCount: Math.max(2, Math.round(num(L.petal_count, num(dflt.petal_count, 14)))),
+            cxPx: resolveCoord(L.center_x, wpx, scale),
+            cyPx: resolveCoord(L.center_y, hpx, scale),
+            innerRadiusPx: num(L.inner_radius_mm, num(dflt.inner_radius_mm, 0)) * scale
+        };
+
+    }
+    function patternGeometry(pattern, b, cfg, maskSubs, srcPath) {
+        pattern=currentPattern(pattern);
+        var polys;
+        if (pattern === 'parallel') polys = genParallel(b, cfg);
+        else if (pattern === 'facet') polys = genFacet(b, cfg);
+        else if (pattern === 'flow') polys = cfg.colorField ? genColorFlow(b, cfg) : genFlow(b, cfg);
+        else if (pattern === 'wave') polys = genWave(b, cfg);
+        else if (pattern === 'zigzag') polys = genZigzag(b, cfg);
+        else if (pattern === 'chevron') polys = genChevron(b, cfg);
+        else if (pattern === 'feather') polys = genFeather(b, cfg);
+        else if (pattern === 'herringbone') polys = genHerringbone(b, cfg);
+        else if (pattern === 'bilateral_flow') polys = genBilateral(b, cfg);
+        else if (pattern === 'meander') polys = genMeander(b, cfg);
+        else if (pattern === 'contour' || pattern === 'topographic') polys = genContour(maskSubs, cfg, pattern === 'topographic');
+        else if (pattern === 'fan') polys = genFan(b, cfg);
+        else if (pattern === 'concentric') polys = genConcentric(b, cfg);
+        else if (pattern === 'ripple') polys = genRipple(b, cfg);
+        else if (pattern === 'vortex') polys = genVortex(b, cfg);
+        else if (pattern === 'petal_rosette') polys = genPetal(b, cfg);
+        else if (pattern === 'diamond_lattice') polys = genDiamond(b, cfg);
+        else if (pattern === 'diamond_tri') polys = genDiamondTri(b, cfg);
+        else if (pattern === 'moire_radial') polys = genMoireRadial(b, cfg);
+        else if (pattern === 'triangle_lattice') polys = genTriLattice(b, cfg);
+        else if (pattern === 'hex_lattice') polys = genHex(b, cfg);
+        else if (pattern === 'checker') polys = genChecker(b, cfg);
+        else if (pattern === 'carbon_fiber') polys = genCarbon(b, cfg);
+        else if (pattern === 'scale') polys = genScale(b, cfg);
+        else if (pattern === 'dash_field') polys = genDash(b, cfg);
+        else if (pattern === 'dot_field') polys = genDots(b, cfg);
+        else if (pattern === 'short_curve') polys = genShortCurve(b, cfg);
+        else if (pattern === 'interlace' || pattern === 'braid' || pattern === 'cube_iso' || pattern === 'guilloche' || pattern === 'organic_field' || pattern === 'moire_pair' || pattern === 'angle_switch' || pattern === 'density_switch' || pattern === 'latent_image' || pattern === 'image_switch')
+            throw new Error(srcPath + ': 纹样 ' + pattern + ' 为设计意图, 宏内尚未实现, 请按《工作流》手工制作。');
+        else throw new Error(srcPath + ': 未知纹样 ' + pattern);
+
         return polys;
     }
 
@@ -2992,42 +3717,20 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 /* ---- 单层处理开始: 任何一层出错只跳过该层, 不中断整次生成 ---- */
                 var group = null;
                 try {
-                var pattern = L.pattern || dflt.pattern || 'facet';
-                var lineMm = num(L.line_mm, num(dflt.line_mm, 0.15));
-                var minLineMm = num(L.min_line_mm, num(dflt.min_line_mm, 0.10));
-                var gapDenseMm = num(L.gap_dense_mm, num(dflt.gap_dense_mm, 0.12));
-                var gapMidMm = num(L.gap_mid_mm, num(dflt.gap_mid_mm, 0.15));
-                var gapSparseMm = num(L.gap_sparse_mm, num(dflt.gap_sparse_mm, 0.20));
-                if (lineMm < minLineMm) throw new Error(srcPath + ': line_mm ' + lineMm + ' 小于 min_line_mm ' + minLineMm);
-                if (!(lineMm > 0)) throw new Error(srcPath + ': 线宽必须大于 0（为 0 会导致纹样步距为 0 而陷入死循环）');
-                if (!(gapMidMm > 0)) throw new Error(srcPath + ': 中隙必须大于 0（为 0 会导致纹样步距为 0 而陷入死循环）');
-                if (!(gapDenseMm <= gapMidMm && gapMidMm <= gapSparseMm)) throw new Error(srcPath + ': 净隙需 dense<=mid<=sparse');
+                stage = '检查图层: ' + srcPath;
+                var originalPattern = L.pattern || dflt.pattern || 'facet';
+                var pattern = currentPattern(originalPattern);
+                var cfg = patternSettings(L,dflt,scale,wpx,hpx,srcPath);
                 var tolPx = num(L.path_tolerance_px, num(dflt.path_tolerance_px, 1.0));
-
-                var cfg = {
-                    linePx: lineMm * scale, minLinePx: minLineMm * scale,
-                    gapDensePx: gapDenseMm * scale, gapMidPx: gapMidMm * scale, gapSparsePx: gapSparseMm * scale,
-                    dirRad: num(L.direction_deg, num(dflt.direction_deg, 0)) * Math.PI / 180,
-                    ampPx: num(L.amplitude_mm, num(dflt.amplitude_mm, 0.9)) * scale,
-                    wavePx: num(L.wavelength_mm, num(dflt.wavelength_mm, 12)) * scale,
-                    segLenPx: num(L.segment_length_mm, num(dflt.segment_length_mm, 2)) * scale,
-                    gradientAxis: L.gradient_axis || dflt.gradient_axis || 'none',
-                    denseEnd: L.dense_end || dflt.dense_end || 'bottom',
-                    branchAngleRad: num(L.branch_angle_deg, num(dflt.branch_angle_deg, 45)) * Math.PI / 180,
-                    fanArcRad: num(L.fan_arc_deg, num(dflt.fan_arc_deg, 120)) * Math.PI / 180,
-                    petalCount: Math.max(2, Math.round(num(L.petal_count, num(dflt.petal_count, 14)))),
-                    cxPx: resolveCoord(L.center_x, wpx, scale),
-                    cyPx: resolveCoord(L.center_y, hpx, scale),
-                    innerRadiusPx: num(L.inner_radius_mm, num(dflt.inner_radius_mm, 0)) * scale
-                };
-
                 stage = '取样区域: ' + srcPath;
-                var subs = getRegionSubs(src, layer, tolPx, config.fast, sampleReuse);
+                var alphaPct = num(L.alpha_threshold_pct, num(dflt.alpha_threshold_pct, 25));
+                if (!(alphaPct >= 1 && alphaPct <= 100)) throw new Error('透明阈值需在 1～100%');
+                var subs = getRegionSubs(src, layer, tolPx, config.fast, sampleReuse, alphaPct);
                 if (!readModeLogged) { readModeLogged = true; plog('路径读取方式(标定结果): ' + pathReadInfo); }
                 plog('[' + (li + 1) + '/' + layers.length + '] ' + srcPath + ' 纹样=' + pattern + ' 区域子路径=' + subs.length);
                 if (lastSampleMs) plog('取样明细 ms: 建文档=' + lastSampleMs.doc + ' 复制=' + lastSampleMs.dup + ' 合并=' + lastSampleMs.merge + ' 载入透明度=' + lastSampleMs.load + ' 转路径=' + lastSampleMs.mwp + ' 读路径=' + lastSampleMs.read + ' 合计=' + lastSampleMs.total + ' 读取=' + lastReadMode);
                 app.activeDocument = master;
-                if (!subs.length) { log('EMPTY 区域为空, 跳过: ' + srcPath); continue; }
+                if (!subs.length) { log('EMPTY 区域为空(图层没有可见像素), 跳过: ' + srcPath); continue; }
 
                 var bb = subsBBox(subs);
                 if (!bb || !isFinite(bb[0]) || !isFinite(bb[1]) || !isFinite(bb[2]) || !isFinite(bb[3]) || bb[2] <= bb[0] || bb[3] <= bb[1])
@@ -3044,11 +3747,8 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     stage = '扣除已生成区域: ' + srcPath;
                     var tBool = new Date().getTime(), regPathB = null;
                     try {
-                        if (subs.length > MAX_SUBPATHS) plog('区域路径按面积截断(相减用): ' + subs.length + ' -> ' + MAX_SUBPATHS + ' 条子路径');
-                        /* 这几步在大区域上可能各要几十秒到几分钟; 每步前后各写一行日志,
-                         * 万一卡住(003 在 PS 25.11 上停过一次)能一眼看出停在哪一步。 */
-                        plog('扣除步骤: 建相减路径(' + Math.min(subs.length, MAX_SUBPATHS) + ' 条子路径)...');
-                        regPathB = master.pathItems.add('ZG_temp_bool_' + String(new Date().getTime()), subsPxToPt(master, limitSubs(subs)));
+                        plog('扣除步骤: 建相减路径(' + subs.length + ' 条子路径)...');
+                        regPathB = addRegionPath(master, 'ZG_temp_bool_' + String(new Date().getTime()), subs);
                         plog('扣除步骤: 建路径完成; 转选区并扣除已生成区域...');
                         regPathB.makeSelection();
                         master.selection.load(usedCh, SelectionType.DIMINISH);
@@ -3064,10 +3764,11 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                             continue;
                         }
                         plog('扣除步骤: 选区相减完成; 转工作路径...');
-                        master.selection.makeWorkPath(Math.max(tolPx, 2.0));   // 蒙版是裁切边界, 用较粗容差显著减少碎片与耗时
+                        master.selection.makeWorkPath(tolPx);
                         plog('扣除步骤: 工作路径完成; 读回锚点...');
-                        var clippedSubs = readWorkPathFast(master);
-                        if (clippedSubs && clippedSubs.length) maskSubs = clippedSubs;
+                        var clippedSubs = readWorkPathFast(master) || readRegionDOM(findWorkPath(master), master);
+                        if (!clippedSubs.length) throw new Error('扣除后未读到有效轮廓');
+                        maskSubs = clippedSubs;
                         try { master.selection.deselect(); } catch (eD1) {}
                         try {   // 清掉布尔运算留下的工作路径
                             for (var wi = 0; wi < master.pathItems.length; wi++)
@@ -3081,25 +3782,9 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     } catch (eBool) {
                         try { if (regPathB) regPathB.remove(); } catch (eR2) {}
                         try { master.selection.deselect(); } catch (eD2) {}
-                        plog('警告: 扣除已生成区域失败, 本层按原区域生成: ' + (eBool && eBool.message ? eBool.message : String(eBool)));
+                        throw new Error('扣除已生成区域失败，为防止重叠已停止本层: ' + (eBool && eBool.message ? eBool.message : String(eBool)));
                     }
                 }
-                /* ---- 蒙版边界简化: 丢掉比纹样还小的碎屑, 并把子路径数压进路径上限 ---- */
-                var sim = simplifyMaskSubs(maskSubs, cfg);
-                if (sim.dropped) plog('蒙版简化: 子路径 ' + maskSubs.length + ' -> ' + sim.subs.length + ' (丢碎屑 ' + sim.dropped + ', 保留面积 ' + (sim.areaAll > 0 ? Math.round(100 * sim.areaKept / sim.areaAll) : 100) + '%)');
-                if (!sim.subs.length) {
-                    /* 剩余区域全是放不下一条线的碎屑 —— 本层没有可放纹样的地方。
-                     * 若本层下面还有已生成的子层, 仍建一个空容器组(纯容器允许无蒙版)把子层按源层级收进去,
-                     * 否则它们会散落在母版顶层、丢掉源文件的层级。 */
-                    covered++;
-                    plog('COVERED 剩余区域仅碎屑(小于纹样尺度), 跳过本层纹样: ' + srcPath);
-                    log('COVERED 剩余区域仅碎屑, 跳过: ' + srcPath);
-                    keepContainerForChildren(srcPath, hideOut, L);
-                    continue;
-                }
-                maskSubs = sim.subs;
-                var mbSim = subsBBox(maskSubs);
-                if (mbSim && mbSim[2] > mbSim[0] && mbSim[3] > mbSim[1]) b = { x0: mbSim[0], y0: mbSim[1], x1: mbSim[2], y1: mbSim[3] };
                 plog('bbox ' + b.x0 + ',' + b.y0 + '..' + b.x1 + ',' + b.y1 + ' linePx=' + cfg.linePx + ' gapMid=' + cfg.gapMidPx + ' gapSparse=' + cfg.gapSparsePx + ' dirRad=' + cfg.dirRad);
 
                 /* 剩余区域比两条线还窄(被先做的层扣到只剩几像素的缝)时, 生成出来全是退化几何,
@@ -3112,6 +3797,9 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     continue;
                 }
 
+                // 留空的坐标按最终可用区域定位。显式数值仍使用原来的画布坐标。
+                if (typeof L.center_x !== 'number') cfg.cxPx = (b.x0+b.x1)/2;
+                if (typeof L.center_y !== 'number') cfg.cyPx = (b.y0+b.y1)/2;
                 var polys;
                 stage = '生成纹样: ' + srcPath;
                 var tGen0 = new Date().getTime();
@@ -3127,45 +3815,36 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     }
                     cfg.regionGrid = regionGrid;
                 }
-                if (pattern === 'content_flow' && !cfg.flowField) {
-                    /* 随形流场需要画面分析: GUI 已分析过会带在 L.analysis 里, 否则现算一次 */
-                    var anF = (L.analysis && L.analysis.field) ? L.analysis : analyzeLayer(src, layer, analysisReuse);
-                    if (anF && anF.ok && anF.field) cfg.flowField = anF.field;
+                var colorThreshold = num(L.color_threshold, num(dflt.color_threshold, originalPattern !== pattern ? 18 : 0));
+                if (pattern === 'flow' && colorThreshold !== 0) {
+                    if (!(colorThreshold>=1 && colorThreshold<=255 && colorThreshold===Math.floor(colorThreshold)))
+                        throw Error('色差阈值需为 0～255 的整数');
+                    var colorImg = L.colorSample || sampleFlowRGB(src, layer, analysisReuse);
+                    if (colorImg && colorImg.ok) {
+                        var cache = L.colorAnalysis;
+                        cfg.colorField = cache && cache.threshold===colorThreshold && cache.alphaPct===alphaPct ?
+                            cache.field : colorFlowField(colorImg, colorThreshold, alphaPct);
+                    }
+                    var flowNote = '顺势流线 ' + srcPath + ' 色差阈值=' + colorThreshold + ' ' +
+                        (cfg.colorField ? '颜色引导格=' + cfg.colorField.edges :
+                        '回退常规流线，' + (colorImg && colorImg.ok ? '未找到明显色差' : '取样失败'));
+                    log(flowNote); plog(flowNote);
                 }
                 plog('开始纹样几何: ' + pattern);
-                if (pattern === 'parallel' || pattern === 'facet') polys = genFacet(b, cfg);
-                else if (pattern === 'flow') polys = genFlow(b, cfg);
-                else if (pattern === 'content_flow') polys = genContentFlow(b, cfg);
-                else if (pattern === 'wave') polys = genWave(b, cfg);
-                else if (pattern === 'zigzag') polys = genZigzag(b, cfg);
-                else if (pattern === 'chevron') polys = genChevron(b, cfg);
-                else if (pattern === 'feather') polys = genFeather(b, cfg);
-                else if (pattern === 'herringbone') polys = genHerringbone(b, cfg);
-                else if (pattern === 'bilateral_flow') polys = genBilateral(b, cfg);
-                else if (pattern === 'meander') polys = genMeander(b, cfg);
-                else if (pattern === 'contour' || pattern === 'topographic') polys = genContour(maskSubs, cfg);
-                else if (pattern === 'fan') polys = genFan(b, cfg);
-                else if (pattern === 'concentric') polys = genConcentric(b, cfg);
-                else if (pattern === 'ripple') polys = genRipple(b, cfg);
-                else if (pattern === 'vortex') polys = genVortex(b, cfg);
-                else if (pattern === 'petal_rosette') polys = genPetal(b, cfg);
-                else if (pattern === 'diamond_lattice') polys = genDiamond(b, cfg);
-                else if (pattern === 'diamond_tri') polys = genDiamondTri(b, cfg);
-                else if (pattern === 'moire_radial') polys = genMoireRadial(b, cfg);
-                else if (pattern === 'triangle_lattice') polys = genTriLattice(b, cfg);
-                else if (pattern === 'hex_lattice') polys = genHex(b, cfg);
-                else if (pattern === 'checker') polys = genChecker(b, cfg);
-                else if (pattern === 'carbon_fiber') polys = genCarbon(b, cfg);
-                else if (pattern === 'scale') polys = genScale(b, cfg);
-                else if (pattern === 'dash_field') polys = genDash(b, cfg);
-                else if (pattern === 'dot_field') polys = genDots(b, cfg);
-                else if (pattern === 'short_curve') polys = genShortCurve(b, cfg);
-                else if (pattern === 'interlace' || pattern === 'braid' || pattern === 'cube_iso' || pattern === 'guilloche' || pattern === 'organic_field' || pattern === 'moire_pair' || pattern === 'angle_switch' || pattern === 'density_switch' || pattern === 'latent_image' || pattern === 'image_switch')
-                    throw new Error(srcPath + ': 纹样 ' + pattern + ' 为设计意图, 宏内尚未实现, 请按《工作流》手工制作。');
-                else throw new Error(srcPath + ': 未知纹样 ' + pattern);
-
+                polys = patternGeometry(pattern, b, cfg, maskSubs, srcPath);
                 plog('纹样几何返回: 候选多边形=' + polys.length);
                 polys = normalizePolys(polys);   // 压到 Photoshop 单子路径 1000 点上限内
+                var extraCount = 0;
+                if (num(L.fill_voids, num(dflt.fill_voids, 1)) && !cfg.innerRadiusPx &&
+                    (cfg.colorField || /^(contour|topographic|petal_rosette)$/.test(pattern))) {
+                    var extraLines = fillVoids(polys, b, cfg);
+                    if (extraLines.length) {
+                        extraLines = filterPolysToRegion(extraLines, maskSubs, cfg.linePx, regionGrid).polys;
+                        extraCount = extraLines.length;
+                        polys = polys.concat(extraLines);
+                        plog('大块空白补纹 ' + extraCount + ' 条');
+                    }
+                }
                 var tGen1 = new Date().getTime();
                 if (!polys.length) { log('NOLINES 区域过小未产生线, 跳过: ' + srcPath); continue; }
 
@@ -3218,10 +3897,12 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     var chunk = polys.slice(batch.start, batch.end);
                     var sh = createSolidShape(master, chunk, outName + '_shape' + (cnt + 1));
                     var sb = sh.layer.bounds;
-                    var sl = toNum(sb[0]), stp = toNum(sb[1]), sr = toNum(sb[2]), sbb = toNum(sb[3]);
-                    if (sl < -wpx || stp < -hpx || sr > wpx * 2 || sbb > hpx * 2) {
+                    var sl = ptToPx(master, sb[0]), stp = ptToPx(master, sb[1]), sr = ptToPx(master, sb[2]), sbb = ptToPx(master, sb[3]);
+                    var gb = polysBBox(chunk);
+                    var tol = gb ? Math.max(2, Math.max(gb[2] - gb[0], gb[3] - gb[1]) * 0.02) : 2;
+                    if (!boundsNear([sl, stp, sr, sbb], gb, tol)) {
                         try { sh.layer.remove(); } catch (e3) {}
-                        throw new Error(srcPath + ': 形状越界，疑似 pixel/point 换算错误: ' + sl + ',' + stp + '..' + sr + ',' + sbb);
+                        throw new Error(srcPath + ': 形状包围盒异常，疑似 pixel/point 换算错误: 形状 ' + sl + ',' + stp + '..' + sr + ',' + sbb + ' / 几何 ' + (gb ? gb.join(',') : '空'));
                     }
                     sh.layer.move(shapeHost, ElementPlacement.INSIDE);
                     cnt++;
@@ -3235,7 +3916,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                     var regPath = null;
                     try {
                         stage = '建立组矢量蒙版: ' + srcPath;
-                        regPath = master.pathItems.add('ZG_temp_region_' + String(new Date().getTime()), subsPxToPt(master, limitSubs(maskSubs)));
+                        regPath = addRegionPath(master, 'ZG_temp_region_' + String(new Date().getTime()), maskSubs);
                         plog('已加区域路径, 挂组蒙版...');
                         applyVectorMask(master, shapeHost, regPath);
                         plog('组蒙版: 矢量蒙版已建立; 并入已生成区域...');
@@ -3281,7 +3962,7 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 group.visible = !hideOut;
                 if (hideOut) { hiddenCount++; hiddenGroups.push(group); }
                 made++;
-                log((hideOut ? 'OK(hidden) ' : 'OK ') + srcPath + ' -> ' + groupName + ' | ' + pattern + ' 线数=' + polys.length + ' 形状层=' + cnt + ' 矢量=是 区域蒙版=' + (!config.fast ? '是' : '否(诊断模式)') + ' 子路径=' + subs.length + ' 蒙版=' + maskSubs.length);
+                log((hideOut ? 'OK(hidden) ' : 'OK ') + srcPath + ' -> ' + groupName + ' | ' + pattern + ' 线数=' + polys.length + ' 形状层=' + cnt + ' 矢量=是 区域蒙版=' + (!config.fast ? '是' : '否(诊断模式)') + ' 子路径=' + subs.length + ' 蒙版=' + maskSubs.length + ' 折光强度=' + Math.round(cfg.light*100) + '% 补纹=' + extraCount + ' 透明阈值=' + alphaPct + '%');
                 } catch (layerErr) {
                     var lmsg = (layerErr && layerErr.message) ? layerErr.message : String(layerErr);
                     plog('失败(已跳过该层): ' + srcPath + ' | ' + lmsg);
@@ -3296,7 +3977,25 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
                 /* ---- 单层处理结束 ---- */
             }
 
-            blank.remove();
+            /* 所有层都失败/跳过时母版里只剩空白层; Photoshop 不允许删除最后一层
+             * (会报「命令"删除"当前不可用」把整次生成变成异常终止), 这里先给出明确原因。 */
+            stage = '清理母版';
+            var outGroupCount = 0;
+            for (var ogi = 0; ogi < master.layerSets.length; ogi++)
+                if (String(master.layerSets[ogi].name).indexOf('ZG_OUT__') === 0) outGroupCount++;
+            if (!outGroupCount) {
+                var skipNotes = [];
+                for (var ri = 0; ri < report.length; ri++) {
+                    var rm = String(report[ri]);
+                    if (/^(EMPTY|COVERED|NOLINES|SKIP|MISSING)/.test(rm)) skipNotes.push(rm);
+                }
+                var firstFail = failed.length ? ('；首个失败: ' + failed[0]) : '';
+                var firstSkip = skipNotes.length ? ('；' + skipNotes.slice(0, 3).join('；')) : '';
+                throw new Error('没有生成任何纹样（' + failed.length + ' 层失败，' + (layers.length - failed.length) + ' 层跳过）' + firstFail + firstSkip);
+            }
+            try { blank.remove(); } catch (eBlank) {
+                plog('警告: 母版空白层删除失败(不影响输出): ' + (eBlank && eBlank.message ? eBlank.message : String(eBlank)));
+            }
 
             /* ---- 按源图层层级嵌套输出组(只做父子级, 不加剪辑蒙版) ---- */
             var nested = 0, nestFail = 0;
@@ -3408,6 +4107,13 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
 
     ZG.generate = generate;
     ZG.collectLayers = collectLayers;
+    ZG.detectSingleArtwork = detectSingleArtwork;
+    ZG.colorFlowField = colorFlowField;
+    ZG.sampleFlowRGB = sampleFlowRGB;
+    ZG.previewClipBase = function (src,layer) {
+        if (!isClippedLayer(layer)) return null;
+        return findClipBase(src,layer) || {visible:false};
+    };
     ZG.suggest = suggest;
     ZG.suggestAll = suggestAll;
     ZG.suggestFor = suggestFor;
@@ -3420,13 +4126,31 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
     /* 仅供 scripts/ 下的自检脚本调用, 不参与生成流程。
      * 用途: 在 Photoshop 里直接跑纯函数自检(不建文档、不生成母版), 见 references/validation.md。 */
     ZG.__selftest = {
+        copySampleLayer: copySampleLayer,
         isNoRefraction: isNoRefraction,
-        limitSubs: limitSubs,
-        simplifyMaskSubs: simplifyMaskSubs,
-        subSignedArea: subSignedArea,
-        subPerimeter: subPerimeter,
+        isClippedLayer: isClippedLayer,
+        needsNativePath: needsNativePath,
+        regionLoops: regionLoops,
+        patternGeometry: patternGeometry,
+        currentPattern: currentPattern,
+        patternSettings: patternSettings,
+        rdpClosed: rdpClosed,
+        normalizePolys: normalizePolys,
+        planShapeBatches: planShapeBatches,
+        genFacet: genFacet,
+        genParallel: genParallel,
+        genFan: genFan,
+        genVortex: genVortex,
+        fillVoids: fillVoids,
+        genPetal: genPetal,
+        genChevron: genChevron,
+        genFeather: genFeather,
         genMoireRadial: genMoireRadial,
-        genContentFlow: genContentFlow,
+        colorFlowField: colorFlowField,
+        colorDirection: colorDirection,
+        singleArtwork: singleArtwork,
+        sampleIsInk: sampleIsInk,
+        inkName: inkName,
         computeFeatures: computeFeatures,
         filterPolysToRegion: filterPolysToRegion,
         buildParityGrid: buildParityGrid,
@@ -3448,6 +4172,8 @@ var ZG_CORE_VERSION = '2026-09-24a';   // 便于在 zg_progress.txt 里确认实
         getRegionSubs: getRegionSubs,
         subsBBox: subsBBox,
         subsPxToPt: subsPxToPt,
+        polysBBox: polysBBox,
+        boundsNear: boundsNear,
         MAX_SUBPATHS: MAX_SUBPATHS
     };
 }());

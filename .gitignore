@@ -3,5 +3,8 @@
 测试反馈
 scripts/selftest_result.txt
 成品
-tools
+tools/*
+!tools/build_live.py
+!tools/build_bundle.py
+scripts/ZGPreview.exe
 branding
